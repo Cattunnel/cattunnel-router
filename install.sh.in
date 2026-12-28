@@ -219,6 +219,10 @@ pm_has() {  # <пакет>
 		*)         $PM list-installed 2>/dev/null | grep -q "^$1 " ;;
 	esac
 }
+# Если cattunnel-home уже установлен, обновляем его вместе с основным пакетом (без обязательного --home).
+if [ -z "$HOME_PKG" ] && [ $HOME_ONLY = 0 ] && pm_has cattunnel-home; then
+	row=$(pick "home-$KIND"); [ -n "$row" ] && { set -- $row; HOME_PKG=$1; HOME_SHA=$2; HOME_KB=$3; }
+fi
 # зависимости - заранее и по одной, чтобы было видно, какая не встала
 if [ "$KIND" = entware ]; then deps="curl"; else deps="curl kmod-tun"; fi
 missing=""

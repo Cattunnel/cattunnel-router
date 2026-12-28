@@ -95,6 +95,7 @@ cattunnel test                       # «ok: интернет через тун�
 - Поиск флешки для копий (`/tmp/mnt`, `/mnt`, `/media`, только Read/Write) с откатом во внутреннюю память (`$ETC/backups`) и исключением `backups` из копии.
 - Кнопки «Создать резервную копию», «Восстановить последнюю» и «Заводской сброс» в «Настройках» LuCI и веб-страницы (с whitelist в CGI/ACL и запуском `reset`/`restore` отдельно от CGI-запроса).
 - Обновлена документация и добавлены тесты `tests/test_backup_reset.py`.
+- Исправлена гонка при истечении `upgrade.pending` на Entware (барьер `upgrade_guard off` снимается до удаления метки), увеличено ожидание перезагрузки страницы после `reset`/`restore` в LuCI и standalone-панели, добавлено автообновление уже установленного `cattunnel-home` в `install.sh`.
 
 **1.6.0**
 - Полная поддержка всех форматов ключей CatTunnel 1.6 (NineLives/XHTTP, CatTail, XMUX, CatWhiskers/паддинг, `keepalive 60/check`, постквантовый TLS) и цепочек из 2 серверов.

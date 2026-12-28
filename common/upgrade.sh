@@ -39,8 +39,9 @@ upgrade_pending_live() {
 	fi
 	# A detached expiry watcher must not expire a following installer's marker.
 	[ "$#" -lt 2 ] || [ "$(cat "$1/upgrade.pending" 2>/dev/null)" = "$2" ] || return 1
-	rm -f "$1/upgrade.pending"
+	# Remove the barrier before clearing the marker so readers never observe an expired marker with live rules.
 	upgrade_guard off
+	rm -f "$1/upgrade.pending"
 	return 1
 }
 

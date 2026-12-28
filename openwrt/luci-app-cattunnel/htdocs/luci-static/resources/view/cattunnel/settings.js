@@ -225,15 +225,16 @@ return view.extend({
 
 	backupSection() {
 		const makeBackup = () => ct.act([ 'backup' ]);
+		const waitMs = window.CT_STANDALONE ? 15000 : 1500;
 		const restore = () => {
 			if (!window.confirm('Восстановить последнюю резервную копию? Текущие настройки будут сначала сохранены.'))
 				return Promise.resolve();
-			return ct.act([ 'restore', 'latest' ], 'Восстановление запущено').then(() => setTimeout(() => location.reload(), 3000));
+			return ct.act([ 'restore', 'latest' ], window.CT_STANDALONE ? 'Восстановление запущено' : 'Восстановление выполнено').then(() => setTimeout(() => location.reload(), waitMs));
 		};
 		const reset = () => {
 			if (!window.confirm('Полный заводской сброс? Подписка, ключи, настройки и дом будут удалены. Перед сбросом автоматически создаётся резервная копия.'))
 				return Promise.resolve();
-			return ct.act([ 'reset' ], 'Заводской сброс запущен').then(() => setTimeout(() => location.reload(), 3000));
+			return ct.act([ 'reset' ], window.CT_STANDALONE ? 'Заводской сброс запущен' : 'Заводской сброс выполнен').then(() => setTimeout(() => location.reload(), waitMs));
 		};
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, 'Резервная копия и сброс'),
