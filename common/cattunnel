@@ -48,6 +48,11 @@
 #   cattunnel ru update|status          российские сети для RU_DIRECT (geoip:ru, сами раз в 20 ч)
 #   cattunnel firewall on|off           для tun: пустить LAN в туннель (OpenWrt - зона fw4,
 #                                       Keenetic/Merlin - правила iptables, ставятся при run)
+#   cattunnel backup [метка]            резервная копия настроек, подписки, ключей и дома:
+#                                       на флешку (/tmp/mnt, /mnt), иначе во внутреннюю память
+#   cattunnel restore [файл|latest]     восстановить копию (по умолчанию последнюю)
+#   cattunnel reset [--no-backup]       заводской сброс: сначала копия, затем снятие правил и
+#                                       удаление настроек, подписки, ключей и дома
 #
 # Режимы:
 #   socks - SOCKS5 на $SOCKS (127.0.0.1:1080), UDP тоже. Для mihomo/nikki: proxy type socks5.
@@ -66,7 +71,7 @@ else
 fi
 ENGINE=$LIB/trusttunnel_client
 # российские сети/домены для RU_DIRECT: встроенные (пакет) + скачанные (ru.cidr, раз в 20 ч)
-case "$LIB" in /opt/*) SHARE=/opt/usr/share/cattunnel ;; *) SHARE=/usr/share/cattunnel ;; esac
+case "$LIB" in /opt/*) SHARE=${CATTUNNEL_SHARE:-/opt/usr/share/cattunnel} ;; *) SHARE=${CATTUNNEL_SHARE:-/usr/share/cattunnel} ;; esac
 RU_BASE=$SHARE/ru_services.txt
 [ ! -f "$SHARE/upgrade.sh" ] || . "$SHARE/upgrade.sh"
 AGE=$LIB/age
@@ -2560,6 +2565,151 @@ doctor_scan() {
 	return 0
 }
 
+backup_writable() {
+	d=$1
+	[ -d "$d" ] || return 1
+	p="$d/.cattunnel-write.$$"
+	: > "$p" 2>/dev/null || return 1
+	rm -f "$p" 2>/dev/null || true
+}
+
+backup_usb_mounts() {
+	if [ -n "${CATTUNNEL_BACKUP_DIR:-}" ]; then
+		backup_writable "$CATTUNNEL_BACKUP_DIR" || return 0
+		echo "$CATTUNNEL_BACKUP_DIR"
+		return 0
+	fi
+	mount 2>/dev/null | while read -r _dev _on mp _rest; do
+		case "$_rest" in *"(ro"*) continue ;; esac
+		for root in ${CATTUNNEL_USB_DIRS:-/tmp/mnt /mnt /media}; do
+			case "$mp" in
+				"$root"/*) backup_writable "$mp" && echo "$mp"; break ;;
+			esac
+		done
+	done
+}
+
+backup_internal_dir() { echo "$ETC/backups"; }
+
+backup_dirs() {
+	backup_usb_mounts
+	echo "$ETC/backups"
+}
+
+backup_latest() {
+	best=""; best_t=0
+	for d in $(backup_dirs); do
+		for f in "$d"/cattunnel-backup-*; do
+			[ -d "$f" ] || continue
+			t=$(stat -c %Y "$f" 2>/dev/null || date -r "$f" +%s 2>/dev/null || echo 0)
+			case "$t" in ''|*[!0-9]*) t=0 ;; esac
+			if [ "$t" -ge "$best_t" ]; then best=$f; best_t=$t; fi
+		done
+	done
+	[ -n "$best" ] || return 1
+	echo "$best"
+}
+
+backup_create() {
+	tag=${1:-}
+	case "$tag" in
+		''|*[!A-Za-z0-9._-]*) [ -z "$tag" ] || die "метка копии: только латиница, цифры, точка, дефис, подчёркивание" ;;
+	esac
+	[ ${#tag} -le 32 ] || die "метка копии: до 32 символов"
+	dir=$(backup_usb_mounts | head -n 1 || true)
+	if [ -z "$dir" ]; then dir=$(backup_internal_dir); fi
+	mkdir -p "$dir" || die "не создать каталог копий $dir"
+	chmod 700 "$dir" 2>/dev/null || true
+	dst="$dir/cattunnel-backup-$(date '+%Y%m%d-%H%M%S')${tag:+-$tag}"
+	i=0
+	while [ -e "$dst" ]; do i=$((i + 1)); dst="$dir/cattunnel-backup-$(date '+%Y%m%d-%H%M%S')${tag:+-$tag}-$i"; done
+	stage="$RUN/backup.stage.$$"
+	rm -rf "$stage"
+	mkdir -p "$dst" "$stage" || die "не создать копию $dst"
+	if [ -d "$ETC" ]; then
+		for f in "$ETC"/* "$ETC"/.[!.]* "$ETC"/..?*; do
+			[ -e "$f" ] || [ -L "$f" ] || continue
+			[ "$f" = "$ETC/backups" ] && continue
+			cp -R "$f" "$stage/" || { rm -rf "$stage" "$dst"; die "не скопировать настройки в $dst"; }
+		done
+		cp -R "$stage/." "$dst/" || { rm -rf "$stage" "$dst"; die "не скопировать настройки в $dst"; }
+	fi
+	rm -rf "$stage"
+	chmod -R go-rwx "$dst" 2>/dev/null || true
+	BACKUP_LAST=$dst
+	echo "$dst"
+}
+
+reset_prepare() {
+	$0 stop --force >/dev/null 2>&1 || true
+	if [ "$WEB" = on ] || [ -f "$RUN/web.pid" ]; then $0 web off >/dev/null 2>&1 || true; fi
+	if [ "${NIKKI:-}" = on ]; then $0 nikki off >/dev/null 2>&1 || true; fi
+	if [ -f "$HOME_DIR/enabled" ]; then $0 home off >/dev/null 2>&1 || true; fi
+	if command -v upgrade_guard >/dev/null 2>&1; then upgrade_guard off "$ETC" >/dev/null 2>&1 || true; fi
+	if command -v tun_guard >/dev/null 2>&1; then tun_guard off "$TUN_DEV" >/dev/null 2>&1 || true; fi
+	dns_apply off >/dev/null 2>&1 || true
+	devices_apply off >/dev/null 2>&1 || true
+	firewall off >/dev/null 2>&1 || true
+	for f in "$RUN"/*; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		[ "$f" = "$RUN/web-task.log" ] && continue
+		rm -rf -- "$f"
+	done
+}
+
+cmd_backup() {
+	d=$(backup_create "${1:-}") || die "резервная копия не создана"
+	case "$d" in
+		"$ETC"/*) echo "резервная копия (внутренняя память): $d" ;;
+		*) echo "резервная копия (флешка): $d" ;;
+	esac
+}
+
+cmd_restore() {
+	src=${1:-latest}
+	if [ "$src" = latest ] || [ -z "$src" ]; then
+		src=$(backup_latest) || die "резервных копий нет: сначала cattunnel backup"
+	fi
+	[ -d "$src" ] && [ -f "$src/cattunnel.conf" -o -f "$src/servers.bundle" -o -d "$src/home" ] || die "копия не найдена: $src"
+	cur=$(backup_create restore) || die "не удалось сохранить текущее состояние перед восстановлением"
+	reset_prepare
+	mkdir -p "$ETC"
+	cp -R "$src/." "$ETC/" || die "не восстановить копию $src"
+	chmod 700 "$ETC" 2>/dev/null || true
+	chmod -R go-rwx "$ETC" 2>/dev/null || true
+	echo "восстановлено из $src (предыдущее состояние: $cur)"
+	if grep -qx "WEB='on'" "$ETC/cattunnel.conf" 2>/dev/null && [ -f "$ETC/web.conf" ]; then
+		$0 web start >/dev/null 2>&1 || true
+	fi
+	if [ -f "$HOME_DIR/enabled" ]; then $0 home start-daemon >/dev/null 2>&1 || true; fi
+	if [ -f /etc/openwrt_release ] && [ -x /etc/init.d/cattunnel ]; then
+		/etc/init.d/cattunnel restart >/dev/null 2>&1 || true
+	else $0 start >/dev/null 2>&1 || true; fi
+	echo "служба перезапущена"
+}
+
+cmd_reset() {
+	if [ "${1:-}" != --no-backup ]; then
+		d=$(backup_create reset) || die "сброс отменён: не удалось сделать резервную копию"
+	fi
+	reset_prepare
+	keep="$ETC/backups"
+	if [ -d "$ETC" ]; then
+		for f in "$ETC"/* "$ETC"/.[!.]* "$ETC"/..?*; do
+			[ -e "$f" ] || [ -L "$f" ] || continue
+			[ "$f" = "$keep" ] && continue
+			rm -rf -- "$f"
+		done
+	fi
+	if [ -x /etc/init.d/cattunnel ]; then /etc/init.d/cattunnel enable >/dev/null 2>&1 || true; fi
+	echo "заводской сброс выполнен"
+	if [ -n "${d:-}" ]; then
+		echo "резервная копия: $d"
+		echo "вернуть: cattunnel restore $(printf '%s' "$d" | sed 's/ /\\ /g')"
+	else echo "резервная копия не создавалась (--no-backup)"; fi
+	echo "дальше: cattunnel import <ссылка подписки>"
+}
+
 cmd_report() {
 	echo 'CatTunnel router problem report v1'
 	printf 'Time (UTC): '; date -u '+%Y-%m-%dT%H:%M:%SZ'
@@ -2874,6 +3024,9 @@ case "${1:-}" in
 	web)    shift; cmd_web "$@" ;;
 	direct) shift; cmd_direct "$@" ;;
 	upgrade) shift; cmd_upgrade "$@" ;;
+	backup) shift; cmd_backup "$@" ;;
+	restore) shift; cmd_restore "$@" ;;
+	reset) shift; cmd_reset "$@" ;;
 	autostart) case "${2:-status}" in   # автозапуск при загрузке роутера; переживает переустановку пакета
 	        on)  if [ -x /etc/init.d/cattunnel ]; then /etc/init.d/cattunnel enable; else rm -f "$ETC/autostart.off"; fi; echo "автозапуск включён" ;;
 	        off) if [ -x /etc/init.d/cattunnel ]; then /etc/init.d/cattunnel disable; else touch "$ETC/autostart.off"; fi; echo "автозапуск выключен" ;;

@@ -218,7 +218,30 @@ return view.extend({
 				]))
 			]),
 
-			this.webSection(s, web)
+			this.webSection(s, web),
+			this.backupSection()
+		]);
+	},
+
+	backupSection() {
+		const makeBackup = () => ct.act([ 'backup' ]);
+		const restore = () => {
+			if (!window.confirm('Восстановить последнюю резервную копию? Текущие настройки будут сначала сохранены.'))
+				return Promise.resolve();
+			return ct.act([ 'restore', 'latest' ], 'Восстановление запущено').then(() => setTimeout(() => location.reload(), 3000));
+		};
+		const reset = () => {
+			if (!window.confirm('Полный заводской сброс? Подписка, ключи, настройки и дом будут удалены. Перед сбросом автоматически создаётся резервная копия.'))
+				return Promise.resolve();
+			return ct.act([ 'reset' ], 'Заводской сброс запущен').then(() => setTimeout(() => location.reload(), 3000));
+		};
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, 'Резервная копия и сброс'),
+			E('div', { 'class': 'cbi-section-descr' }, 'Копия включает настройки, подписку, ключи, пароль страницы и настройки дома. Пишется на флешку, а если её нет или она не перезаписывается, во внутреннюю память роутера. Заводской сброс всегда создаёт копию первым.'),
+			E('div', { 'class': 'cbi-page-actions', 'style': 'text-align:left' }, [
+				E('button', { 'class': 'btn cbi-button-action', 'click': ui.createHandlerFn(this, makeBackup) }, 'Создать резервную копию'), ' ',
+				E('button', { 'class': 'btn cbi-button-action', 'click': ui.createHandlerFn(this, restore) }, 'Восстановить последнюю'), ' ',
+				E('button', { 'class': 'btn cbi-button-negative', 'click': ui.createHandlerFn(this, reset) }, 'Заводской сброс') ])
 		]);
 	},
 

@@ -17,6 +17,7 @@ The tests run the real router scripts (`common/cattunnel`, `common/upgrade.sh`, 
 | `test_device_key.py` | the device key and the one-time link exchange, subscription mirrors, decryption with the new and the fallback key, anti-DPI method choice, the router network check, building the engine config |
 | `test_report.py` | `cattunnel report` is useful and never exposes the subscription, passwords or keys |
 | `test_upgrade.py` | the temporary block during an update, rollback of files and the package database, installer locks, the difference between a plain stop and `stop --force` |
+| `test_backup_reset.py` | backup to USB with fallback to internal memory, factory reset with automatic backup, restore, crash test of a stuck all-LAN kill switch followed by a return to selected devices, CGI and ACL whitelist |
 | `test_matrix_safety.py` | the lab's own safety checks |
 
 ## Container lab

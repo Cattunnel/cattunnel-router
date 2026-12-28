@@ -102,3 +102,28 @@ cattunnel web on                     # then http://<router address>:8090
 The page shows the state, start and stop, the network devices with "through VPN" checkboxes, the server, the kill switch, Russian sites direct and the idle minutes. `cattunnel web off` turns the page off, and `cattunnel web status` shows its state.
 
 On OpenWrt the pages are in LuCI: "Services → CatTunnel". A separate web page can also be enabled there with `cattunnel web on`.
+
+## Backup and factory reset
+
+```
+cattunnel backup [label]         # copy of settings, subscription, keys, web password and P2P home
+cattunnel restore [path|latest]  # restore a copy, latest by default
+cattunnel reset [--no-backup]    # full factory reset
+```
+
+The copy goes into a `cattunnel-backup-<date>-<time>[-<label>]` directory on a mounted read-write
+USB stick (`/tmp/mnt`, `/mnt`, `/media`). With no writable USB mount it goes into the router's
+internal memory (`$ETC/backups`, that is `/opt/etc/cattunnel/backups` on Entware and
+`/etc/cattunnel/backups` on OpenWrt). Backup files get mode 600, and the `backups` directory is
+excluded from the copy so backups never nest inside backups.
+
+`cattunnel reset` creates a copy first and only then stops the service, turns off the web page
+and P2P home, removes the DEVICES and DNS rules and the persistent all-LAN kill switch
+(`CATTUNNEL_KS` / `cattunnel_ks`), and deletes everything in `$ETC` except `$ETC/backups`.
+The package and binaries stay installed. The command prints the backup path and a ready
+`cattunnel restore` line. `--no-backup` skips the copy. The "Settings" page in LuCI and the
+standalone page have three buttons: create backup, restore latest and factory reset. Reset and
+restore run detached from the CGI request so stopping the web server does not cut the response.
+
+Restoring also saves the current state as a copy before overwriting, then brings back the files
+and starts the service, the web page and P2P home if they were enabled in the copy.

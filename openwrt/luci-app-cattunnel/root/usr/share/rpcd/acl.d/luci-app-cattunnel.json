@@ -121,6 +121,18 @@
 				"/usr/bin/cattunnel upgrade check": [
 					"exec"
 				],
+				"/usr/bin/cattunnel backup *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel backup": [
+					"exec"
+				],
+				"/usr/bin/cattunnel restore latest": [
+					"exec"
+				],
+				"/usr/bin/cattunnel reset": [
+					"exec"
+				],
 				"/usr/bin/cattunnel stop --force": [
 					"exec"
 				]

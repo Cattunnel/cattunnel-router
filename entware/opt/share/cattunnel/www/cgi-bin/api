@@ -2,7 +2,7 @@
 # CatTunnel: API веб-страницы (Keenetic/Merlin, lighttpd с паролем). GET - состояние, серверы,
 # устройства; POST - изменения, только с заголовком X-CatTunnel: 1 (чужая страница в браузере
 # так не сможет - нужен CORS-preflight, а сервер его не разрешает). Значения проверяет сам cattunnel.
-CT=/opt/bin/cattunnel; [ -x "$CT" ] || CT=/usr/bin/cattunnel   # Keenetic/Merlin или OpenWrt
+CT=${CATTUNNEL_BIN:-}; [ -n "$CT" ] || { CT=/opt/bin/cattunnel; [ -x "$CT" ] || CT=/usr/bin/cattunnel; }
 INIT=/opt/etc/init.d/S99cattunnel
 PATH=/opt/bin:/opt/sbin:/sbin:/bin:/usr/sbin:/usr/bin; export PATH   # lighttpd даёт CGI пустое окружение
 
@@ -67,8 +67,17 @@ case "$(param action)" in
 					"log|"*|"import|"*|"add-link|"*|"del-link|"*|"forget-addr|"*|"use|"*|"set|"*|"direct|"*|"chain|"*|"home|"*) ok=1 ;;
 					"nikki|status"|"nikki|on"|"nikki|off"|"firewall|on"|"firewall|off"|"dns|on"|"dns|off"|"doctor|--apply") ok=1 ;;
 					"devices|on"|"devices|off"|"devices|status"|"ru|status"|"ru|update"|"web|status"|"web|password") ok=1 ;;
+					"backup|"*|"reset|"|"restore|latest") ok=1 ;;
 				esac
-				[ $ok = 1 ] || { hdr "403 Forbidden"; echo '{"code":-1,"stdout":"","stderr":"команда не разрешена"}'; exit 0; } ;;
+				[ $ok = 1 ] || { hdr "403 Forbidden"; echo '{"code":-1,"stdout":"","stderr":"команда не разрешена"}'; exit 0; }
+				case "${1:-}" in
+					reset|restore)
+						case "$CT" in /opt/*) rundir=/opt/var/run/cattunnel ;; *) rundir=/var/run/cattunnel ;; esac
+						mkdir -p "$rundir" 2>/dev/null || rundir=/tmp
+						log="$rundir/web-task.log"
+						( trap '' HUP; sleep 1; "$CT" "$@" ) > "$log" 2>&1 < /dev/null &
+						hdr; printf '{"code":0,"stdout":%s,"stderr":""}\n' "$(jstr "Запущено: $1. Ход: $log")"; exit 0 ;;
+				esac ;;
 			*) hdr "403 Forbidden"; echo '{"code":-1,"stdout":"","stderr":"нельзя"}'; exit 0 ;;
 		esac
 		e=$(mktemp /tmp/ct_web.XXXXXX)
