@@ -21,6 +21,8 @@ fi
 [ "$table" = "nat" ] || [ "$table" = "filter" ] || [ "$table" = "mangle" ] || exit 0
 # веб-страница CatTunnel: Keenetic стёр правило INPUT - вернуть (только домашняя сеть)
 [ "$table" = filter ] && grep -qx "WEB='on'" /opt/etc/cattunnel/cattunnel.conf 2>/dev/null && /opt/bin/cattunnel web fw >/dev/null 2>&1
+# дом (P2P): Keenetic стёр правило INPUT для UDP-порта - вернуть
+[ "$table" = filter ] && [ -f /opt/etc/cattunnel/home/enabled ] && /opt/bin/cattunnel home fw >/dev/null 2>&1
 # настройки не исполняем (как и сам cattunnel) - только читаем MODE
 grep -qx "MODE='tun'" /opt/etc/cattunnel/cattunnel.conf 2>/dev/null || exit 0
 # DEVICES: Keenetic стёр и наши метки - вернуть (сторож cattunnel тоже проверяет раз в 30 с).

@@ -2,11 +2,13 @@
 # CatTunnel для роутеров - установка одной командой (OpenWrt 23.05/24.10/25.x, Keenetic и
 # ASUS Merlin с Entware).
 #
-#   sh install.sh [--check] [--reinstall] [--no-luci] [--file <пакет>] [--from <адрес папки>]
+#   sh install.sh [--check] [--reinstall] [--no-luci] [--home] [--file <пакет>] [--from <адрес папки>]
 #
 #   --check    только проверить роутер и сказать, какой пакет подходит; ничего не ставить
 #   --reinstall поставить заново, даже если эта версия уже стоит (починить установку)
 #   --no-luci  без страниц в LuCI (на OpenWrt они ставятся, если LuCI есть)
+#   --home     дополнительно поставить cattunnel-home (экспериментальный режим P2P-дома на роутере)
+#   --home-only поставить только cattunnel-home (не трогая основной пакет cattunnel)
 #   --file     поставить уже скачанный пакет (например, scp в /tmp) - хэш всё равно сверяется
 #   --from     скачивать с этого адреса, а не с зеркал CatTunnel; или папка на роутере со всеми
 #              пакетами (scp в /tmp/ct) - ставит без интернета, хэши сверяются по подписанному install.sh
@@ -36,11 +38,13 @@ fail() { echo "cattunnel-install: ОШИБКА - $*" >&2; exit 1; }
 
 @UPGRADE_HELPERS@
 
-CHECK=0; REINSTALL=0; LUCI=1; FILE=""; FROM=""
+CHECK=0; REINSTALL=0; LUCI=1; WITH_HOME=0; HOME_ONLY=0; FILE=""; FROM=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--check)   CHECK=1 ;;
 	--no-luci) LUCI=0 ;;
+	--home|--with-home) WITH_HOME=1 ;;
+	--home-only) WITH_HOME=1; HOME_ONLY=1; LUCI=0 ;;
 	--reinstall) REINSTALL=1 ;;
 	--file)    [ $# -ge 2 ] || fail "--file <пакет>"; FILE=$2; shift ;;
 	--from)    [ $# -ge 2 ] || fail "--from <адрес папки>"; FROM=${2%/}; shift ;;
@@ -97,6 +101,12 @@ LUCI_PKG=""; LUCI_SHA=""; LUCI_KB=0
 if [ $LUCI = 1 ] && [ "$KIND" != entware ] && [ -d /www/luci-static ]; then
 	row=$(pick "luci-$KIND"); [ -n "$row" ] && { set -- $row; LUCI_PKG=$1; LUCI_SHA=$2; LUCI_KB=$3; }
 fi
+HOME_PKG=""; HOME_SHA=""; HOME_KB=0
+if [ $WITH_HOME = 1 ]; then
+	row=$(pick "home-$KIND")
+	[ -n "$row" ] || fail "в этом install.sh нет пакета cattunnel-home для $KIND/$ARCH"
+	set -- $row; HOME_PKG=$1; HOME_SHA=$2; HOME_KB=$3
+fi
 
 # --- 2. проверки до установки -----------------------------------------------------------
 problems=0
@@ -118,9 +128,13 @@ else
 		warn "рядом nikki/mihomo, а памяти ${mem} МБ и нет swap - вдвоём может не хватить; swap на флешке поможет"
 fi
 
-need=$((NEED_KB + LUCI_KB))
-# на обновлении старая версия освободит своё место
-old_kb=$(du -sk "$LIB" 2>/dev/null | cut -f1); [ -n "$old_kb" ] && need=$((need - old_kb))
+need=$((NEED_KB + LUCI_KB + HOME_KB))
+if [ $HOME_ONLY = 1 ]; then
+	need=$HOME_KB
+else
+	# на обновлении старая версия освободит своё место
+	old_kb=$(du -sk "$LIB" 2>/dev/null | cut -f1); [ -n "$old_kb" ] && need=$((need - old_kb))
+fi
 free=$(df -Pk "$TARGET" 2>/dev/null | awk 'NR == 2 {print $4}')
 if [ -z "$free" ]; then warn "не удалось узнать свободное место в $TARGET - проверяю дальше без этого"
 elif [ "$free" -ge "$need" ]; then ok "место в $TARGET: свободно $((free / 1024)) МБ, нужно $((need / 1024 + 1)) МБ"
@@ -135,7 +149,8 @@ else
 fi
 
 tmpfree=$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 {print $4}')
-pkgkb=$(( (NEED_KB + LUCI_KB) / 2 ))   # пакет сжат примерно вдвое
+pkgkb=$(( (NEED_KB + LUCI_KB + HOME_KB) / 2 ))   # пакет сжат примерно вдвое
+[ $HOME_ONLY = 1 ] && pkgkb=$(( HOME_KB / 2 ))
 if [ -n "$tmpfree" ] && [ "$tmpfree" -lt $((pkgkb + 1024)) ]; then bad "в /tmp (это ОЗУ) свободно $((tmpfree / 1024)) МБ - для скачивания нужно ~$((pkgkb / 1024 + 1)) МБ"
 else ok "/tmp: место для скачивания есть"; fi
 
@@ -408,10 +423,22 @@ fetch() {  # <файл> <sha256> -> $TMPD/<файл>
 	done
 	fail "$1 не скачался ни с одного зеркала"
 }
+if [ $HOME_ONLY = 1 ]; then
+	fetch "$HOME_PKG" "$HOME_SHA"
+	say "ставлю $HOME_PKG (экспериментальный режим P2P-дома)"
+	if [ $REINSTALL = 1 ] && [ "$KIND" != openwrt25 ]; then set -- --force-reinstall; else set --; fi
+	[ $REINSTALL = 1 ] && [ "$KIND" = openwrt25 ] && apk del cattunnel-home >/dev/null 2>&1
+	pm_install "$@" "$TMPD/$HOME_PKG" || fail "не удалось поставить $HOME_PKG"
+	"$LIB/cattunnel-home" --version >/dev/null 2>&1 || fail "cattunnel-home не запускается после установки"
+	ok "cattunnel-home установлен: $("$LIB/cattunnel-home" --version 2>/dev/null | head -n 1)"
+	exit 0
+fi
 { [ $SAME = 1 ] && [ $REINSTALL = 0 ]; } || fetch "$PKG" "$PKG_SHA"
 # LuCI: ставим, если её пакета нет или он другой версии (или --reinstall)
 if [ -n "$LUCI_PKG" ] && [ $REINSTALL = 0 ] && [ "$(installed_ver luci-app-cattunnel)" = "$WANT" ]; then LUCI_PKG=""; fi
 [ -n "$LUCI_PKG" ] && fetch "$LUCI_PKG" "$LUCI_SHA"
+if [ -n "$HOME_PKG" ] && [ $REINSTALL = 0 ] && [ "$(installed_ver cattunnel-home)" = "$WANT" ]; then HOME_PKG=""; fi
+[ -n "$HOME_PKG" ] && fetch "$HOME_PKG" "$HOME_SHA"
 
 # Snapshot the installed package and its database before any removal or overwrite.
 # Dependencies were installed above, so restoring this database does not undo them.
@@ -452,6 +479,13 @@ if [ -n "$LUCI_PKG" ]; then
 	if [ $REINSTALL = 1 ] && [ "$KIND" != openwrt25 ]; then set -- --force-reinstall; else set --; fi
 	[ $REINSTALL = 1 ] && [ "$KIND" = openwrt25 ] && apk del luci-app-cattunnel >/dev/null 2>&1
 	pm_install "$@" "$TMPD/$LUCI_PKG" || warn "страницы LuCI не встали - CatTunnel работает и без них (команда cattunnel)"
+fi
+
+if [ -n "$HOME_PKG" ]; then
+	say "ставлю $HOME_PKG (экспериментальный режим P2P-дома)"
+	if [ $REINSTALL = 1 ] && [ "$KIND" != openwrt25 ]; then set -- --force-reinstall; else set --; fi
+	[ $REINSTALL = 1 ] && [ "$KIND" = openwrt25 ] && apk del cattunnel-home >/dev/null 2>&1
+	pm_install "$@" "$TMPD/$HOME_PKG" || warn "cattunnel-home не встал"
 fi
 
 echo

@@ -28,6 +28,14 @@
 			"path": "cattunnel/servers"
 		}
 	},
+	"admin/services/cattunnel/home": {
+		"title": "Дом (P2P)",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "cattunnel/home"
+		}
+	},
 	"admin/services/cattunnel/settings": {
 		"title": "Настройки",
 		"order": 30,

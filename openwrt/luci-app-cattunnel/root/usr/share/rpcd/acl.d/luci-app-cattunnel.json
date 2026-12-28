@@ -30,6 +30,18 @@
 				"/usr/bin/cattunnel json direct": [
 					"exec"
 				],
+				"/usr/bin/cattunnel json home": [
+					"exec"
+				],
+				"/usr/bin/cattunnel home log *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel home status": [
+					"exec"
+				],
+				"/usr/bin/cattunnel chain status": [
+					"exec"
+				],
 				"/usr/bin/cattunnel report": [
 					"exec"
 				]
@@ -38,6 +50,24 @@
 		"write": {
 			"file": {
 				"/usr/bin/cattunnel import *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel add-link *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel del-link *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel forget-addr *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel chain *": [
+					"exec"
+				],
+				"/usr/bin/cattunnel home *": [
+					"exec"
+				],
+				"/etc/init.d/cattunnel-home *": [
 					"exec"
 				],
 				"/usr/bin/cattunnel update": [

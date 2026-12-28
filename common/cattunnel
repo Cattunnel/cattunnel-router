@@ -75,12 +75,20 @@ AGE_KEYGEN=$LIB/age-keygen
 [ -x "$AGE_KEYGEN" ] || AGE_KEYGEN=$(command -v age-keygen 2>/dev/null || echo "$LIB/age-keygen")
 SETTINGS=$ETC/cattunnel.conf
 BUNDLE=$ETC/servers.bundle
+MANUAL_BUNDLE=$ETC/manual.bundle
 KEY=$ETC/age.key
 DEVICE_KEY=$ETC/device.key
 TOML=$RUN/client.toml
+TOML_HOP1=$RUN/hop1.toml
 LOG=$RUN/engine.log
+LOG_HOP1=$RUN/hop1.log
 LOG_MAX_KB=256     # журнал движка в tmpfs (это ОЗУ роутера) - не больше этого
 PIDF=$RUN/cattunnel.pid
+HOME_BIN=$LIB/cattunnel-home
+HOME_DIR=$ETC/home
+HOME_CONF=$HOME_DIR/home.conf
+HOME_LOG=$RUN/home.log
+HOME_PIDF=$RUN/home.pid
 TEST_URL=http://connectivitycheck.gstatic.com/generate_204
 RU_LIST_MAX_AGE_MIN=1200   # обновлять российские сети раз в 20 часов (как приложение)
 
@@ -94,6 +102,10 @@ LOGLEVEL=info
 AUTO_WAIT=15
 FAILOVER=on
 KILLSWITCH=on
+PQ_TLS=on
+CHAIN=off
+CHAIN_HOP1=""
+CHAIN_HOP2=""
 MTU=1350
 RU_DIRECT=on
 DNS=router
@@ -109,6 +121,14 @@ OVR_DPI=""
 OVR_DESYNC=""
 OVR_PADDING=""
 OVR_QUIC=""
+OVR_PAD_MODE=""
+OVR_PAD_SCHEME=""
+OVR_XHTTP_TLS_PAD=""
+OVR_UPLOAD_FRAME=""
+OVR_KEEPALIVE=""
+OVR_KEEPALIVE_SIG=""
+OVR_LIFETIME=""
+OVR_P2P_MASK=""
 CHECK_EVERY=30     # проверка туннеля, с
 CHECK_FAILS=4      # столько провалов подряд - сервер считается недоступным (2 мин)
 BACK_AFTER=1800    # на запасном сервере: через столько секунд попробовать вернуться на выбранный
@@ -143,16 +163,25 @@ eff() {  # <сервер> <TLS|DPI|DESYNC|PADDING|QUIC>: свой у серве�
 
 save_setting() {  # name value
 	case "$1" in
-		SUB_URL|SERVER|MODE|SOCKS|TUN_DEV|LOGLEVEL|AUTO_WAIT|FAILOVER|KILLSWITCH|MTU|RU_DIRECT|DNS|NIKKI|DEVICES|IDLE_STOP|WEB|WEB_PORT) ;;
-		OVR_TLS|OVR_DPI|OVR_DESYNC|OVR_PADDING|OVR_QUIC|CHECK_EVERY|CHECK_FAILS|BACK_AFTER) ;;
-		SRV_*_TLS|SRV_*_DPI|SRV_*_DESYNC|SRV_*_PADDING|SRV_*_QUIC)
+		SUB_URL|SERVER|MODE|SOCKS|TUN_DEV|LOGLEVEL|AUTO_WAIT|FAILOVER|KILLSWITCH|PQ_TLS|CHAIN|CHAIN_HOP1|CHAIN_HOP2|MTU|RU_DIRECT|DNS|NIKKI|DEVICES|IDLE_STOP|WEB|WEB_PORT) ;;
+		OVR_TLS|OVR_DPI|OVR_DESYNC|OVR_PADDING|OVR_QUIC|OVR_PAD_MODE|OVR_PAD_SCHEME|OVR_XHTTP_TLS_PAD|OVR_UPLOAD_FRAME|OVR_KEEPALIVE|OVR_KEEPALIVE_SIG|OVR_LIFETIME|OVR_P2P_MASK|CHECK_EVERY|CHECK_FAILS|BACK_AFTER) ;;
+		SRV_*_TLS|SRV_*_DPI|SRV_*_DESYNC|SRV_*_PADDING|SRV_*_QUIC|SRV_*_PAD_MODE|SRV_*_PAD_SCHEME|SRV_*_XHTTP_TLS_PAD|SRV_*_UPLOAD_FRAME|SRV_*_KEEPALIVE|SRV_*_KEEPALIVE_SIG|SRV_*_LIFETIME|SRV_*_P2P_MASK)
 			case "$1" in *[!A-Za-z0-9_]*) die "нет такой настройки: $1" ;; esac ;;
 		*) die "нет такой настройки: $1" ;;
 	esac
 	case "$2" in *"'"*|*'
 '*) die "недопустимое значение" ;; esac
 	# Для сервера проверяем значение как у общей настройки; «sub» - как в подписке.
-	case "$1" in SRV_*) [ "$2" = sub ] || ( save_check "OVR_${1##*_}" "$2" ) || exit 1 ;; *) save_check "$1" "$2" ;; esac
+	case "$1" in
+		SRV_*_PAD_MODE) [ "$2" = sub ] || ( save_check OVR_PAD_MODE "$2" ) || exit 1 ;;
+		SRV_*_PAD_SCHEME) [ "$2" = sub ] || ( save_check OVR_PAD_SCHEME "$2" ) || exit 1 ;;
+		SRV_*_XHTTP_TLS_PAD) [ "$2" = sub ] || ( save_check OVR_XHTTP_TLS_PAD "$2" ) || exit 1 ;;
+		SRV_*_UPLOAD_FRAME) [ "$2" = sub ] || ( save_check OVR_UPLOAD_FRAME "$2" ) || exit 1 ;;
+		SRV_*_KEEPALIVE_SIG) [ "$2" = sub ] || ( save_check OVR_KEEPALIVE_SIG "$2" ) || exit 1 ;;
+		SRV_*_P2P_MASK) [ "$2" = sub ] || ( save_check OVR_P2P_MASK "$2" ) || exit 1 ;;
+		SRV_*) [ "$2" = sub ] || ( save_check "OVR_${1##*_}" "$2" ) || exit 1 ;;
+		*) save_check "$1" "$2" ;;
+	esac
 	touch "$SETTINGS"
 	grep -v "^$1=" "$SETTINGS" > "$SETTINGS.new" || true
 	printf "%s='%s'\n" "$1" "$2" >> "$SETTINGS.new"
@@ -168,22 +197,63 @@ save_check() {  # name value - допустимо ли значение
 		TUN_DEV) printf '%s' "$2" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]{0,14}$' || die "TUN_DEV: латиница/цифры, до 15 символов" ;;
 		SUB_URL) printf '%s' "$2" | grep -Eq '^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%| -]+$' || die "ссылка подписки: недопустимые символы"
 			case "$2" in *'"'*|*'\\'*|*'`'*) die "ссылка подписки: недопустимые символы" ;; esac ;;
-		SERVER) printf '%s' "$2" | grep -Eq '^[A-Za-z0-9_-]{1,32}$' || die "SERVER: недопустимый ключ" ;;
+		SERVER|CHAIN_HOP1|CHAIN_HOP2) [ -z "$2" ] || printf '%s' "$2" | grep -Eq '^[A-Za-z0-9_-]{1,32}$' || die "$1: недопустимый ключ" ;;
 		DEVICES) [ -z "$2" ] || { [ ${#2} -le 512 ] && printf '%s\n' "$2" | grep -Eq '^[0-9A-Za-z:._ *-]*$'; } || die "DEVICES: MAC-адреса или имена устройств через пробел (начало имени - со «*»: S22*)"
 			for d in $2; do case "$d" in *:*) printf '%s' "$d" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' || die "DEVICES: «$d» - не MAC-адрес" ;; esac; done ;;
 		OVR_DESYNC|SRV_*_DESYNC) [ -z "$2" ] || printf '%s' "$2" | grep -Eq '^[-+0-9a-z ]{1,64}$' || die "своя строка: только -s/-o/-d, числа, +s/+h" ;;
+		OVR_PAD_SCHEME) [ -z "$2" ] || printf '%s' "$2" | grep -Eq '^[A-Za-z0-9,=.:/_ -]{1,256}$' || die "pad_scheme: недопустимые символы" ;;
+		OVR_UPLOAD_FRAME)
+			case "$2" in ''|browser|nginx|max) ;;
+				*[!0-9]*) die "upload_frame: browser, nginx, max или число 1024..16375" ;;
+				*) [ "$2" -ge 1024 ] && [ "$2" -le 16375 ] || die "upload_frame: 1024..16375" ;;
+			esac ;;
 	esac
 	case "$1=$2" in
-		WEB=on|WEB=off|NIKKI=on|NIKKI=off|MODE=socks|MODE=tun|FAILOVER=on|FAILOVER=off|KILLSWITCH=on|KILLSWITCH=off|RU_DIRECT=on|RU_DIRECT=off) ;;
-		DNS=router|DNS=tunnel|OVR_TLS=|OVR_TLS=chrome|OVR_TLS=firefox|OVR_TLS=safari|OVR_TLS=okhttp) ;;
+		WEB=on|WEB=off|NIKKI=on|NIKKI=off|MODE=socks|MODE=tun|FAILOVER=on|FAILOVER=off|KILLSWITCH=on|KILLSWITCH=off|PQ_TLS=on|PQ_TLS=off|CHAIN=on|CHAIN=off|RU_DIRECT=on|RU_DIRECT=off) ;;
+		DNS=router|DNS=tunnel|OVR_TLS=|OVR_TLS=chrome|OVR_TLS=chrome_canary|OVR_TLS=firefox|OVR_TLS=safari|OVR_TLS=okhttp|OVR_TLS=boringssl) ;;
 		OVR_DPI=|OVR_DPI=off|OVR_DPI=1|OVR_DPI=2|OVR_DPI=3|OVR_DPI=auto|OVR_DPI=custom|OVR_QUIC=|OVR_QUIC=on|OVR_QUIC=off) ;;
+		OVR_PAD_MODE=|OVR_PAD_MODE=off|OVR_PAD_MODE=tls|OVR_PAD_MODE=h2|OVR_XHTTP_TLS_PAD=|OVR_XHTTP_TLS_PAD=on|OVR_XHTTP_TLS_PAD=off) ;;
+		OVR_KEEPALIVE_SIG=|OVR_KEEPALIVE_SIG=check|OVR_KEEPALIVE_SIG=ping|OVR_P2P_MASK=|OVR_P2P_MASK=on|OVR_P2P_MASK=off) ;;
 		LOGLEVEL=error|LOGLEVEL=warn|LOGLEVEL=info|LOGLEVEL=debug) ;;
-		MTU=*|OVR_PADDING=*|AUTO_WAIT=*|CHECK_EVERY=*|CHECK_FAILS=*|BACK_AFTER=*|IDLE_STOP=*|WEB_PORT=*)
-			case "$2" in ''|*[!0-9]*) [ "$1" = OVR_PADDING ] && [ -z "$2" ] || die "$1: нужно число" ;; esac
-			# if, а не «[ ] && …»: ложь последней командой роняла set (set -e) для всех чисел, кроме MTU
-			if [ "$1" = MTU ]; then { [ "$2" -ge 1200 ] && [ "$2" -le 1500 ]; } || die "MTU: 1200..1500"; fi ;;
-		MODE=*|FAILOVER=*|KILLSWITCH=*|RU_DIRECT=*|DNS=*|OVR_TLS=*|OVR_DPI=*|OVR_QUIC=*|LOGLEVEL=*) die "$1: недопустимое значение '$2'" ;;
+		MTU=*|OVR_PADDING=*|OVR_KEEPALIVE=*|OVR_LIFETIME=*|AUTO_WAIT=*|CHECK_EVERY=*|CHECK_FAILS=*|BACK_AFTER=*|IDLE_STOP=*|WEB_PORT=*)
+			case "$2" in ''|*[!0-9]*)
+				case "$1" in OVR_PADDING|OVR_KEEPALIVE|OVR_LIFETIME) [ -z "$2" ] || die "$1: нужно число" ;; *) die "$1: нужно число" ;; esac ;; esac
+			if [ "$1" = MTU ]; then { [ "$2" -ge 1200 ] && [ "$2" -le 1500 ]; } || die "MTU: 1200..1500"; fi
+			if [ "$1" = OVR_KEEPALIVE ] && [ -n "$2" ]; then { [ "$2" -ge 0 ] && [ "$2" -le 3600 ]; } || die "KEEPALIVE: 0..3600"; fi
+			if [ "$1" = OVR_LIFETIME ] && [ -n "$2" ]; then { [ "$2" -ge 0 ] && [ "$2" -le 86400 ]; } || die "LIFETIME: 0..86400"; fi ;;
+		MODE=*|FAILOVER=*|KILLSWITCH=*|PQ_TLS=*|CHAIN=*|RU_DIRECT=*|DNS=*|OVR_TLS=*|OVR_DPI=*|OVR_QUIC=*|OVR_PAD_MODE=*|OVR_XHTTP_TLS_PAD=*|OVR_KEEPALIVE_SIG=*|OVR_P2P_MASK=*|LOGLEVEL=*) die "$1: недопустимое значение '$2'" ;;
 	esac
+}
+
+b64url_encode() {  # текст -> base64url без padding (чистый awk)
+	if printf 'a' | od -An -tx1 >/dev/null 2>&1; then
+		printf '%s' "$1" | od -An -tx1 -v
+	else
+		printf '%s' "$1" | hexdump -v -e '1/1 "%02x "'
+	fi | awk '
+	BEGIN {
+		a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		h = "0123456789abcdef"
+		for (i = 0; i < 16; i++) hv[substr(h, i + 1, 1)] = i
+		bits = 0; n = 0
+	}
+	{
+		for (i = 1; i <= NF; i++) {
+			s = tolower($i)
+			b = hv[substr(s, 1, 1)] * 16 + hv[substr(s, 2, 1)]
+			bits = bits * 256 + b; n += 8
+			while (n >= 6) {
+				n -= 6; p = 2 ^ n; idx = int(bits / p); bits -= idx * p
+				printf "%s", substr(a, idx + 1, 1)
+			}
+		}
+	}
+	END {
+		if (n > 0) {
+			idx = bits * (2 ^ (6 - n))
+			printf "%s", substr(a, idx + 1, 1)
+		}
+	}'
 }
 
 b64url_decode() {  # base64url -> текст; на чистом awk (в busybox OpenWrt нет base64)
@@ -262,7 +332,7 @@ device_identity() {  # отдельная постоянная identity роут
 device_hwid() {  # random persistent ID, published atomically like device.key
 	if [ ! -e "$ETC/device.id" ]; then
 		dh_tmp=$(mktemp "$ETC/device.id.XXXXXX") || return 1
-		od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$dh_tmp"
+		rand_hex 16 > "$dh_tmp"
 		if ! grep -Eq '^[0-9a-f]{32}$' "$dh_tmp"; then rm -f "$dh_tmp"; return 1; fi
 		if ! ln "$dh_tmp" "$ETC/device.id" 2>/dev/null && [ ! -e "$ETC/device.id" ]; then
 			rm -f "$dh_tmp"; return 1
@@ -441,48 +511,202 @@ cmd_import() {
 	cmd_update
 }
 
+has_any_bundle() { [ -s "$BUNDLE" ] || [ -s "$MANUAL_BUNDLE" ]; }
+
+all_bundles() {
+	[ -s "$BUNDLE" ] && echo "$BUNDLE"
+	[ -s "$MANUAL_BUNDLE" ] && echo "$MANUAL_BUNDLE"
+	return 0
+}
+
+server_line() {  # key -> "@server ..." line from subscription or manual bundle
+	for b in $(all_bundles); do
+		sl=$(grep "^@server $1 " "$b" 2>/dev/null | head -n 1 || true)
+		[ -n "$sl" ] && { printf '%s\n' "$sl"; return 0; }
+	done
+	return 1
+}
+
+is_p2p() {
+	sl=$(server_line "$1" || true)
+	case "$sl" in *" p2p=1"*) return 0 ;; esac
+	section "$1" 2>/dev/null | grep -q '^\[endpoint\.p2p\]'
+}
+
+is_cattail() {
+	section "$1" 2>/dev/null | grep -q '^\[endpoint\.cattail\]'
+}
+
 cmd_list() {
-	[ -f "$BUNDLE" ] || die "сначала cattunnel import / update"
-	sed -n 's/^@server \([^ ]*\) \([^ ]*\) auto=\([01]\).*/\1 \2 \3/p' "$BUNDLE" | while read -r k n a; do
+	has_any_bundle || die "сначала cattunnel import / add-link"
+	for b in $(all_bundles); do
+		sed -n 's/^@server \([^ ]*\) \([^ ]*\) auto=\([01]\)\(.*\)/\1 \2 \3\4/p' "$b"
+	done | awk '!seen[$1]++' | while read -r k n a rest; do
 		mark=" "; [ "$k" = "$SERVER" ] && mark="*"
-		extra=""; [ "$a" = 1 ] && extra=" (анти-DPI: авто)"
-		printf '%s %-8s %s%s\n' "$mark" "$k" "$(b64url_decode "$n")" "$extra"
+		extra=""
+		[ "$a" = 1 ] && extra="$extra (анти-DPI: авто)"
+		case " $rest " in *" p2p=1 "*) extra="$extra [P2P · эксперим.]" ;; esac
+		printf '%s %-12s %s%s\n' "$mark" "$k" "$(b64url_decode "$n")" "$extra"
 	done
 }
 
-section() {  # key -> [endpoint] сервера
-	awk -v k="$1" '$1=="@server" && $2==k {on=1; next} on && $1=="@end" {exit} on {print}' "$BUNDLE"
+section() {  # key -> [endpoint] сервера (из подписки или ручных ключей)
+	for b in $(all_bundles); do
+		out=$(awk -v k="$1" '$1=="@server" && $2==k {on=1; next} on && $1=="@end" {exit} on {print}' "$b")
+		[ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+	done
+	return 0
 }
 
-write_toml() {  # <ключ сервера> [anti_dpi_mode для «авто»]
-	[ -f "$BUNDLE" ] || die "нет подписки: cattunnel import <ссылка> <ключ>"
-	sec=$(section "$1")
-	[ -n "$sec" ] || die "сервера '$1' нет в подписке (cattunnel list)"
-	sec=$(printf '%s\n' "$sec" | apply_overrides "$1" | sed 's/^[[:space:]]*client_random[[:space:]]*=.*/client_random = ""/')
+cmd_add_link() {  # <tt://... | -> [custom_name]
+	[ $# -ge 1 ] || die "cattunnel add-link <tt://...> [имя]"
+	[ -x "$ENGINE" ] || die "нет ядра $ENGINE"
+	uri=$1
+	if [ "$uri" = - ]; then IFS= read -r uri || die "пустой ввод"; fi
+	case "$uri" in tt://*) ;; *) die "ключ должен начинаться с tt://" ;; esac
+	custom_name=${2:-}
+	dec=$(mktemp "$RUN/dec.XXXXXX") || die "не создать временный файл"
+	err=$(mktemp "$RUN/dec.err.XXXXXX") || { rm -f "$dec"; die "не создать временный файл"; }
+	if ! printf '%s\n' "$uri" | "$ENGINE" --decode-deeplink - > "$dec" 2> "$err"; then
+		msg=$(cat "$err" 2>/dev/null); rm -f "$dec" "$err"
+		die "ключ не распознан: ${msg:-ошибка декодирования}"
+	fi
+	rm -f "$err"
+	grep -q '^\[endpoint\]' "$dec" || { rm -f "$dec"; die "декодер не вернул [endpoint]"; }
+	# Извлекаем имя и признаки auto/p2p
+	if [ -n "$custom_name" ]; then
+		dname=$custom_name
+	else
+		dname=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dec" | head -n 1)
+		[ -n "$dname" ] || dname=$(sed -n 's/^hostname = "\(.*\)"$/\1/p' "$dec" | head -n 1)
+		[ -n "$dname" ] || dname="Ключ"
+	fi
+	auto=0
+	if grep -q '^anti_dpi_mode = 4$' "$dec"; then auto=1; fi
+	p2p=0
+	if grep -q '^\[endpoint\.p2p\]' "$dec"; then p2p=1; fi
+	# Нормализуем [endpoint]: убираем name (он в заголовке @server) и anti_dpi_mode = 4 (подбирается сторожем)
+	slug=$(printf '%s' "$dname" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c 1-14)
+	[ -n "$slug" ] || slug="key"
+	key="m-$slug"
+	idx=2
+	while server_line "$key" >/dev/null 2>&1; do
+		key="m-${slug}-${idx}"
+		idx=$((idx + 1))
+	done
+	b64n=$(b64url_encode "$dname")
+	umask 077
+	[ -f "$MANUAL_BUNDLE" ] || printf '# cattunnel-router 1 manual\n' > "$MANUAL_BUNDLE"
+	{
+		printf '@server %s %s auto=%s p2p=%s\n' "$key" "$b64n" "$auto" "$p2p"
+		grep -v '^name = ' "$dec" | grep -v '^anti_dpi_mode = 4$'
+		printf '@end\n'
+	} >> "$MANUAL_BUNDLE"
+	rm -f "$dec"
+	if [ -z "$SERVER" ]; then save_setting SERVER "$key"; fi
+	echo "добавлен ключ $key ($dname)$( [ "$p2p" = 1 ] && echo ' [P2P · экспериментальный]' )"
+}
+
+cmd_del_link() {  # <m-...>
+	[ $# -eq 1 ] || die "cattunnel del-link <ключ>"
+	case "$1" in m-*) ;; *) die "удалять можно только вручную добавленные ключи (m-…)" ;; esac
+	[ -s "$MANUAL_BUNDLE" ] || die "ручных ключей нет"
+	grep -q "^@server $1 " "$MANUAL_BUNDLE" || die "ключа '$1' нет"
+	awk -v k="$1" '$1=="@server" && $2==k {skip=1; next} skip && $1=="@end" {skip=0; next} !skip {print}' "$MANUAL_BUNDLE" > "$MANUAL_BUNDLE.new"
+	mv "$MANUAL_BUNDLE.new" "$MANUAL_BUNDLE"
+	rm -f "$ETC/last_addr.$1" "$ETC/auto_mode.$1"
+	if [ "$SERVER" = "$1" ]; then
+		first=$(servers | head -n 1 || true)
+		save_setting SERVER "$first"
+	fi
+	if [ "$CHAIN_HOP1" = "$1" ] || [ "$CHAIN_HOP2" = "$1" ]; then
+		save_setting CHAIN off
+	fi
+	echo "ключ $1 удалён"
+}
+
+cmd_forget_addr() {
+	[ $# -eq 1 ] || die "cattunnel forget-addr <ключ>"
+	rm -f "$ETC/last_addr.$1"
+	echo "сохранённый адрес для $1 удалён"
+}
+
+cmd_chain() {  # set <hop1> <hop2> | on | off | status
+	case "${1:-status}" in
+	set)
+		[ $# -eq 3 ] || die "cattunnel chain set <сервер1> <сервер2>"
+		h1=$2; h2=$3
+		[ "$h1" != "$h2" ] || die "1-й и 2-й серверы в цепочке должны быть разными"
+		server_line "$h1" >/dev/null 2>&1 || die "сервера '$h1' нет (cattunnel list)"
+		server_line "$h2" >/dev/null 2>&1 || die "сервера '$h2' нет (cattunnel list)"
+		is_p2p "$h2" && die "2-м сервером в цепочке нельзя выбрать P2P-дом"
+		is_cattail "$h2" && die "2-м сервером в цепочке нельзя выбрать CatTail"
+		save_setting CHAIN_HOP1 "$h1"
+		save_setting CHAIN_HOP2 "$h2"
+		save_setting CHAIN on
+		echo "цепочка включена: $h1 → $h2; перезапустите: cattunnel restart" ;;
+	on)
+		[ -n "$CHAIN_HOP1" ] && [ -n "$CHAIN_HOP2" ] || die "сначала задайте серверы: cattunnel chain set <сервер1> <сервер2>"
+		save_setting CHAIN on
+		echo "цепочка включена: $CHAIN_HOP1 → $CHAIN_HOP2" ;;
+	off)
+		save_setting CHAIN off
+		echo "цепочка выключена" ;;
+	status)
+		if [ "$CHAIN" = on ]; then
+			echo "цепочка включена: $CHAIN_HOP1 → $CHAIN_HOP2"
+		else
+			echo "цепочка выключена${CHAIN_HOP1:+ (задано: $CHAIN_HOP1 → $CHAIN_HOP2)}"
+		fi ;;
+	*) die "cattunnel chain set <сервер1> <сервер2> | on | off | status" ;;
+	esac
+}
+
+write_toml() {  # <ключ сервера> [anti_dpi_mode для «авто»] [out_file] [hop_role: normal|hop1|hop2] [proxy_addr] [proxy_user] [proxy_pass] [first_hop_ips]
+	has_any_bundle || die "нет подписки и ключей: cattunnel import / add-link"
+	wt_key=$1
+	wt_dpi=${2:-}
+	wt_out=${3:-$TOML}
+	wt_role=${4:-normal}
+	wt_paddr=${5:-}
+	wt_puser=${6:-}
+	wt_ppass=${7:-}
+	wt_fips=${8:-}
+	sec=$(section "$wt_key")
+	[ -n "$sec" ] || die "сервера '$wt_key' нет в списке (cattunnel list)"
+	sec=$(printf '%s\n' "$sec" | apply_overrides "$wt_key" "$wt_dpi" | sed 's/^[[:space:]]*client_random[[:space:]]*=.*/client_random = ""/')
+	if [ "$wt_role" = hop2 ]; then
+		# Engine outbound_socks5 contract: anti_dpi=false, skip_verification=false, HTTP/2 (no QUIC/HTTP3).
+		sec=$(printf '%s\n' "$sec" | awk '
+			BEGIN { done = 0 }
+			/^anti_dpi = / || /^anti_dpi_mode = / || /^anti_dpi_desync = / || /^skip_verification = / { next }
+			/^upstream_protocol = "(http3|auto)"/ { print "upstream_protocol = \"http2\""; next }
+			NR > 1 && /^\[/ && !done {
+				print "anti_dpi = false"
+				print "skip_verification = false"
+				done = 1
+			}
+			{ print }
+			END { if (!done) { print "anti_dpi = false"; print "skip_verification = false" } }')
+	fi
 	if ! wan_ipv6; then
 		v4_host=$(printf '%s\n' "$sec" | sed -n 's/^hostname = "\([A-Za-z0-9.-]*\)"$/\1/p')
 		sec=$(printf '%s\n' "$sec" | sed 's/^has_ipv6 = .*/has_ipv6 = false/' | resolve_addresses --ipv4 "$v4_host")
 	fi
-	# DNS роутера ведёт в туннель - значит, адреса серверов надо знать до него: резолвим сами
-	# через DNS провайдера и отдаём движку IP (имя остаётся в hostname - для SNI и сертификата).
-	# То же, если DNS роутера для туннеля не годится: прокси-менеджер в режиме fake-ip (mihomo/nikki
-	# через AdGuard отдаёт 198.18.x - движок стучится в фиктивный адрес) или DNS не отвечает.
-	if { [ "$MODE" = tun ] && [ "$DNS" = tunnel ]; } || local_dns_unusable "$(printf '%s\n' "$sec" | first_host)"; then
+	if [ "$wt_role" != hop2 ] && { { [ "$MODE" = tun ] && [ "$DNS" = tunnel ]; } || local_dns_unusable "$(printf '%s\n' "$sec" | first_host)"; }; then
 		sec=$(printf '%s\n' "$sec" | resolve_addresses)
 	fi
 	{
-		echo "# собрано cattunnel из подписки; не править - перезапишется"
+		echo "# собрано cattunnel 1.6; не править - перезапишется"
 		echo "loglevel = \"$LOGLEVEL\""
 		echo 'vpn_mode = "general"'
-		# Kill switch: туннель упал - соединения не уходят напрямую (иначе движок пускает их мимо,
-		# и сторож считает, что всё работает). Выключать только осознанно: cattunnel set KILLSWITCH off.
-		echo "killswitch_enabled = $([ "$KILLSWITCH" = off ] && echo false || echo true)"
-		echo 'post_quantum_group_enabled = true'
-		if [ "$MODE" = tun ] && { [ "$RU_DIRECT" = on ] || [ -n "$(direct_entries)" ]; }; then
-			# Российское - мимо туннеля, как «Российские сервисы» в приложении: домены и СЕТИ (geoip:ru).
-			# По сетям движок пускает напрямую всё, что пришло в туннель к российскому адресу, - без DNS
-			# (vk.com, ya.ru и т. п. через зарубежный выход не открываются). Работает и с DEVICES.
-			# Плюс свой список «сайты и IP напрямую» (cattunnel direct) - как в приложении.
+		if [ "$wt_role" = hop1 ] || [ "$wt_role" = hop2 ]; then
+			echo 'killswitch_enabled = true'
+		else
+			echo "killswitch_enabled = $([ "$KILLSWITCH" = off ] && echo false || echo true)"
+		fi
+		echo "post_quantum_group_enabled = $([ "$PQ_TLS" = off ] && echo false || echo true)"
+		if [ "$wt_role" != hop1 ] && [ "$MODE" = tun ] && { [ "$RU_DIRECT" = on ] || [ -n "$(direct_entries)" ]; }; then
 			printf 'exclusions = ['
 			{ if [ "$RU_DIRECT" = on ]; then printf '%s\n' '*.ru' '*.su' '*.xn--p1ai' '*.xn--d1acj3b' '*.moscow' '*.tatar'; ru_entries; fi
 			  direct_entries; } |
@@ -494,50 +718,127 @@ write_toml() {  # <ключ сервера> [anti_dpi_mode для «авто»]
 		fi
 		echo
 		printf '%s\n' "$sec"
-		[ -n "${2:-}" ] && echo "anti_dpi_mode = $2"
+		if [ "$wt_role" = hop2 ]; then
+			echo
+			echo '[outbound_socks5]'
+			echo "address = \"$wt_paddr\""
+			echo "username = \"$wt_puser\""
+			echo "password = \"$wt_ppass\""
+			if [ -n "$wt_fips" ]; then
+				printf 'first_hop_addresses = ['
+				printf '%s\n' "$wt_fips" | awk 'NF && !seen[$0]++ { printf "%s\"%s\"", (n++ ? ", " : ""), $0 }'
+				echo ']'
+			fi
+		fi
 		echo
-		case "$MODE" in
-			socks)
-				echo '[listener.socks]'
-				echo "address = \"$SOCKS\""
-				;;
-			tun)
-				echo '[listener.tun]'
-				echo 'bound_if = ""'
-				echo "device_name = \"$TUN_DEV\""
-				if [ -n "$DEVICES" ]; then
-					# только выбранные устройства: маршруты ставит devices_apply (своя таблица по метке)
-					echo 'included_routes = []'
-					echo 'excluded_routes = []'
-				else
-					echo 'included_routes = ["0.0.0.0/1", "128.0.0.0/1", "2000::/3"]'
-					echo "excluded_routes = [$(excluded_routes "$sec")]"
-				fi
-				echo "mtu_size = $MTU"
-				echo 'change_system_dns = false'
-				;;
-			*) die "MODE должен быть socks или tun" ;;
-		esac
-	} > "$TOML.new"
-	mv "$TOML.new" "$TOML"
+		if [ "$wt_role" = hop1 ]; then
+			echo '[listener.socks]'
+			echo "address = \"$wt_paddr\""
+			echo "username = \"$wt_puser\""
+			echo "password = \"$wt_ppass\""
+		else
+			case "$MODE" in
+				socks)
+					echo '[listener.socks]'
+					echo "address = \"$SOCKS\""
+					;;
+				tun)
+					echo '[listener.tun]'
+					echo 'bound_if = ""'
+					echo "device_name = \"$TUN_DEV\""
+					if [ -n "$DEVICES" ]; then
+						echo 'included_routes = []'
+						echo 'excluded_routes = []'
+					else
+						echo 'included_routes = ["0.0.0.0/1", "128.0.0.0/1", "2000::/3"]'
+						echo "excluded_routes = [$(excluded_routes "$sec")]"
+					fi
+					echo "mtu_size = $MTU"
+					echo 'change_system_dns = false'
+					;;
+				*) die "MODE должен быть socks или tun" ;;
+			esac
+		fi
+	} > "$wt_out.new"
+	chmod 600 "$wt_out.new"
+	mv "$wt_out.new" "$wt_out"
 }
 
-apply_overrides() {  # <сервер>; stdin: его [endpoint] -> с настройками «для экспертов»
-	awk -v tls="$(eff "$1" TLS)" -v dpi="$(eff "$1" DPI)" -v desync="$(eff "$1" DESYNC)" -v pad="$(eff "$1" PADDING)" -v quic="$(eff "$1" QUIC)" '
+apply_overrides() {  # <сервер> [forced_dpi_mode]; stdin: [endpoint] + опциональные подсекции ([endpoint.p2p], [endpoint.cattail], [[endpoint.rotation]])
+	last_a=$(cat "$ETC/last_addr.$1" 2>/dev/null | head -n 1 || true)
+	awk \
+		-v tls="$(eff "$1" TLS)" \
+		-v dpi="$(eff "$1" DPI)" \
+		-v fdpi="${2:-}" \
+		-v desync="$(eff "$1" DESYNC)" \
+		-v pad="$(eff "$1" PADDING)" \
+		-v quic="$(eff "$1" QUIC)" \
+		-v pmode="$(eff "$1" PAD_MODE)" \
+		-v pscheme="$(eff "$1" PAD_SCHEME)" \
+		-v xtlspad="$(eff "$1" XHTTP_TLS_PAD)" \
+		-v uframe="$(eff "$1" UPLOAD_FRAME)" \
+		-v ka="$(eff "$1" KEEPALIVE)" \
+		-v kasig="$(eff "$1" KEEPALIVE_SIG)" \
+		-v life="$(eff "$1" LIFETIME)" \
+		-v p2pmask="$(eff "$1" P2P_MASK)" \
+		-v lasta="$last_a" '
 	function q(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return "\"" s "\"" }
-	tls != "" && /^tls_profile = / { next }
-	dpi != "" && /^(anti_dpi|anti_dpi_mode|anti_dpi_desync) = / { next }
-	pad != "" && /^h2_padding_frames = / { next }
-	quic != "" && /^block_quic = / { next }
-	{ print }
-	END {
+	function emit_endpoint_overrides() {
+		if (emitted) return
+		emitted = 1
 		if (tls != "") print "tls_profile = " q(tls)
-		if (dpi == "off") print "anti_dpi = false"
+		if (fdpi != "") { print "anti_dpi = true"; print "anti_dpi_mode = " fdpi }
+		else if (dpi == "off") print "anti_dpi = false"
 		else if (dpi ~ /^[123]$/) { print "anti_dpi = true"; print "anti_dpi_mode = " dpi }
 		else if (dpi == "auto") print "anti_dpi = true"
 		else if (dpi == "custom" && desync != "") { print "anti_dpi = true"; print "anti_dpi_desync = " q(desync) }
 		if (pad != "" && pad + 0 > 0) print "h2_padding_frames = " (pad + 0 > 64 ? 64 : pad + 0)
 		if (quic == "on") print "block_quic = true"
+		else if (quic == "off") print "block_quic = false"
+		if (pmode != "") print "pad_mode = " q(pmode)
+		if (pscheme != "") print "pad_scheme = " q(pscheme)
+		if (xtlspad == "on") print "xhttp_tls_pad = true"
+		else if (xtlspad == "off") print "xhttp_tls_pad = false"
+		if (uframe != "") {
+			if (uframe ~ /^[0-9]+$/) { print "connect_upload_frame = " uframe; print "xhttp_upload_frame = " uframe }
+			else { print "connect_upload_frame = " q(uframe); print "xhttp_upload_frame = " q(uframe) }
+		}
+		if (ka != "") print "keepalive_interval_secs = " (ka + 0)
+		if (kasig != "") print "keepalive_signal = " q(kasig)
+		if (life != "") print "session_lifetime_secs = " (life + 0)
+		if (lasta != "") print "last_known_address = " q(lasta)
+	}
+	BEGIN { in_sub = 0; in_p2p = 0; emitted = 0; p2p_mask_done = 0 }
+	NR > 1 && /^\[/ {
+		if (!in_sub) emit_endpoint_overrides()
+		if (in_p2p && p2pmask != "" && !p2p_mask_done) {
+			print "mask = " (p2pmask == "off" ? "false" : "true")
+			p2p_mask_done = 1
+		}
+		in_sub = 1
+		in_p2p = ($0 == "[endpoint.p2p]") ? 1 : 0
+		print
+		next
+	}
+	!in_sub && tls != "" && /^tls_profile = / { next }
+	!in_sub && (dpi != "" || fdpi != "") && /^(anti_dpi|anti_dpi_mode|anti_dpi_desync) = / { next }
+	!in_sub && pad != "" && /^h2_padding_frames = / { next }
+	!in_sub && quic != "" && /^block_quic = / { next }
+	!in_sub && pmode != "" && /^pad_mode = / { next }
+	!in_sub && pscheme != "" && /^pad_scheme = / { next }
+	!in_sub && xtlspad != "" && /^xhttp_tls_pad = / { next }
+	!in_sub && uframe != "" && /^(connect_upload_frame|xhttp_upload_frame) = / { next }
+	!in_sub && ka != "" && /^keepalive_interval_secs = / { next }
+	!in_sub && kasig != "" && /^keepalive_signal = / { next }
+	!in_sub && life != "" && /^session_lifetime_secs = / { next }
+	!in_sub && lasta != "" && /^last_known_address = / { next }
+	in_p2p && p2pmask != "" && /^mask = / { next }
+	{ print }
+	END {
+		if (!in_sub) emit_endpoint_overrides()
+		if (in_p2p && p2pmask != "" && !p2p_mask_done) {
+			print "mask = " (p2pmask == "off" ? "false" : "true")
+		}
 	}'
 }
 
@@ -577,7 +878,20 @@ excluded_routes() {  # <секция>: локальные сети мимо ту
 		# DNS провайдера для российских зон - напрямую, не через туннель.
 		if [ "$RU_DIRECT" != off ]; then for w in $(wan_dns); do list="$list $w/32"; done; fi
 	fi
-	printf '%s' "$list" | awk '{ for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? ", " : ""), $i }'
+	# Службы знакомства P2P-дома: при HOME_RENDEZVOUS_VIA=direct (по умолчанию) идут мимо VPN,
+	# чтобы служба видела реальный домашний WAN IP; при HOME_RENDEZVOUS_VIA=vpn идут внутри туннеля.
+	if home_enabled && [ -f "$HOME_CONF" ]; then
+		home_load
+		if [ "${HOME_RENDEZVOUS_VIA:-direct}" != vpn ]; then
+			for ra in $HOME_RENDEZVOUS; do
+				case "$ra" in
+					\[*\]:*) rip=${ra#\[}; rip=${rip%%\]:*}; [ -n "$rip" ] && list="$list $rip/128" ;;
+					*.*.*.*:*) rip=${ra%:*}; [ -n "$rip" ] && list="$list $rip/32" ;;
+				esac
+			done
+		fi
+	fi
+	printf '%s' "$list" | awk '{ for (i = 1; i <= NF; i++) if (!seen[$i]++) printf "%s\"%s\"", (n++ ? ", " : ""), $i }'
 }
 
 cidr_contains() {  # <сеть/длина> <IP> -> 1/0
@@ -708,13 +1022,21 @@ probe() {  # есть ли интернет через туннель
 
 is_auto() {
 	case "$(eff "$1" DPI)" in auto) return 0 ;; '') ;; *) return 1 ;; esac
-	grep -q "^@server $1 .* auto=1" "$BUNDLE" 2>/dev/null
+	sl=$(server_line "$1" || true)
+	case "$sl" in *" auto=1"*) return 0 ;; esac
+	return 1
 }
 
-servers() { sed -n 's/^@server \([^ ]*\) .*/\1/p' "$BUNDLE"; }
+servers() {
+	for b in $(all_bundles); do
+		sed -n 's/^@server \([^ ]*\) .*/\1/p' "$b"
+	done | awk '!seen[$0]++'
+}
 
-next_server() {  # после $1 по порядку подписки, по кругу
-	n=$(servers | awk -v k="$1" 'NR==1{f=$0} hit{print; done=1; exit} $0==k{hit=1} END{if(!done)print f}')
+next_server() {  # после $1 по порядку подписки/ключей, по кругу; P2P-дома пропускаются автосменой
+	cand=$(servers | while read -r sk; do is_p2p "$sk" || echo "$sk"; done)
+	[ -n "$cand" ] || { echo "$1"; return 0; }
+	n=$(printf '%s\n' "$cand" | awk -v k="$1" 'NR==1{f=$0} hit{print; done=1; exit} $0==k{hit=1} END{if(!done)print f}')
 	echo "${n:-$1}"
 }
 
@@ -727,6 +1049,7 @@ trim_log() {  # обрезать журнал на месте: движок пи
 }
 
 PID=""
+PID_HOP1=""
 rules_pending() { upgrade_pending_live "$ETC" || [ -f "$RUN/restart.pending" ]; }
 pending_token() { stat -c "%i:%Y:%Z" "$1" 2>/dev/null; cat "$1" 2>/dev/null; }
 
@@ -764,12 +1087,21 @@ release_rules() {  # explicit user stop; configuration and subscription are reta
 
 stop_engine() {
 	[ "${1:-}" = --idle ] || hold_rules
-	[ -n "$PID" ] || return 0
-	kill "$PID" 2>/dev/null || true
-	i=0; while kill -0 "$PID" 2>/dev/null && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
-	kill -9 "$PID" 2>/dev/null || true
-	wait "$PID" 2>/dev/null || true
-	PID=""
+	for sp in $PID $PID_HOP1; do
+		[ -n "$sp" ] && kill "$sp" 2>/dev/null || true
+	done
+	i=0
+	while [ $i -lt 5 ]; do
+		alive=0
+		for sp in $PID $PID_HOP1; do [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && alive=1; done
+		[ $alive = 0 ] && break
+		sleep 1; i=$((i + 1))
+	done
+	for sp in $PID $PID_HOP1; do
+		[ -n "$sp" ] && { kill -9 "$sp" 2>/dev/null || true; wait "$sp" 2>/dev/null || true; }
+	done
+	PID=""; PID_HOP1=""
+	rm -f "$RUN/hop1.pid"
 }
 
 # Пауза, которую прерывает сигнал: у sh ловушка срабатывает только после текущей команды, и обычный
@@ -804,6 +1136,92 @@ engine_tail() {  # последние строки журнала движка -
 	tail -n 3 "$LOG" 2>/dev/null | while IFS= read -r line; do say "  движок: $line"; done
 }
 
+harvest_p2p_address() {  # <server_key>: сохранить P2P_ADDRESS из журнала движка
+	[ -f "$LOG" ] || return 0
+	pa=$(sed -n 's/^P2P_ADDRESS \([^[:space:]]*\)$/\1/p' "$LOG" 2>/dev/null | tail -n 1 || true)
+	if [ -n "$pa" ]; then
+		umask 077
+		printf '%s\n' "$pa" > "$ETC/last_addr.$1"
+	fi
+}
+
+last_p2p_failure() {  # код ошибки P2P из последних строк журнала движка
+	[ -f "$LOG" ] || return 0
+	tail -n 60 "$LOG" 2>/dev/null | sed -n 's/.*failure=\(p2p_[a-z_]*\).*/\1/p' | tail -n 1 || true
+}
+
+rand_hex() {  # <bytes>
+	out=$(od -An -N"$1" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+	[ -n "$out" ] || out=$(hexdump -vn "$1" -e '1/1 "%02x"' /dev/urandom 2>/dev/null || true)
+	printf '%s' "$out"
+}
+
+pick_chain_port() {
+	rh=$(rand_hex 2)
+	case "$rh" in ''|*[!0-9a-fA-F]*) rn=100 ;; *) rn=$((0x$rh)) ;; esac
+	base=$((19000 + rn % 2000))
+	for p in $(seq "$base" $((base + 20))); do
+		port_busy "$p" || { echo "$p"; return 0; }
+	done
+	echo 19180
+}
+
+connect_chain() {  # <hop1> <hop2>: поднять цепочку (hop1 -> loopback SOCKS5 -> hop2)
+	h1=$1; h2=$2
+	trim_log
+	kill_strays
+	if [ -d "/sys/class/net/$TUN_DEV" ] && ! engine_running; then ip link delete "$TUN_DEV" 2>/dev/null || true; fi
+	cport=$(pick_chain_port)
+	cuser=$(rand_hex 8)
+	cpass=$(rand_hex 16)
+	caddr="127.0.0.1:$cport"
+	write_toml "$h1" "" "$TOML_HOP1" hop1 "$caddr" "$cuser" "$cpass"
+	ca_build
+	: > "$LOG_HOP1"
+	if [ -s "$ETC/ca.pem" ]; then SSL_CERT_FILE="$ETC/ca.pem" "$ENGINE" --config "$TOML_HOP1" >> "$LOG_HOP1" 2>&1 &
+	else "$ENGINE" --config "$TOML_HOP1" >> "$LOG_HOP1" 2>&1 &
+	fi
+	PID_HOP1=$!
+	echo "$PID_HOP1" > "$RUN/hop1.pid"
+	i=0; h1_ok=0
+	while [ $i -lt 20 ] && kill -0 "$PID_HOP1" 2>/dev/null; do
+		nap 1; i=$((i + 1))
+		code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -x "socks5h://$cuser:$cpass@$caddr" "$TEST_URL" || true)
+		if [ "$code" = 204 ]; then h1_ok=1; break; fi
+	done
+	if [ "$h1_ok" != 1 ]; then
+		say "цепочка: 1-й сервер ($h1) не подключился"
+		stop_engine
+		return 1
+	fi
+	# Собираем IP 1-го сервера, чтобы трафик 1-го звена не зациклился в TUN 2-го.
+	fips=$(sed -n 's/^addresses = \[\(.*\)\]/\1/p' "$TOML_HOP1" | tr ',' '\n' | tr -d ' "' | sed 's/^\[\(.*\)\]:[0-9]*$/\1/; s/:[0-9]*$//' |
+		while read -r ah; do
+			case "$ah" in
+				*:*|[0-9]*.[0-9]*.[0-9]*.[0-9]*) echo "$ah" ;;
+				?*) resolve4 "$ah" 2>/dev/null || true ;;
+			esac
+		done | sort -u)
+	write_toml "$h2" "" "$TOML" hop2 "$caddr" "$cuser" "$cpass" "$fips"
+	if [ -s "$ETC/ca.pem" ]; then SSL_CERT_FILE="$ETC/ca.pem" "$ENGINE" --config "$TOML" >> "$LOG" 2>&1 &
+	else "$ENGINE" --config "$TOML" >> "$LOG" 2>&1 &
+	fi
+	PID=$!
+	i=0
+	while [ $i -lt $((AUTO_WAIT * 2)) ] && kill -0 "$PID" 2>/dev/null && kill -0 "$PID_HOP1" 2>/dev/null; do
+		nap 1; i=$((i + 1))
+		if [ "$MODE" = tun ] && [ -n "$DEVICES" ] && [ -d "/sys/class/net/$TUN_DEV" ]; then devices_check "$h2"; fi
+		if probe; then
+			say "цепочка подключена: $h1 → $h2"
+			return 0
+		fi
+	done
+	say "цепочка: 2-й сервер ($h2) не подключился через $h1"
+	engine_tail
+	stop_engine
+	return 1
+}
+
 connect() {  # <сервер>: поднять движок и дождаться интернета; 0 - работает (PID жив)
 	k=$1
 	if is_auto "$k"; then
@@ -831,6 +1249,7 @@ connect() {  # <сервер>: поднять движок и дождаться
 			# DEVICES: проверка идёт с адреса tt0 - его правило и маршрут нужны ДО проверки
 			if [ "$MODE" = tun ] && [ -n "$DEVICES" ] && [ -d "/sys/class/net/$TUN_DEV" ]; then devices_check "$k"; fi
 			if probe; then
+				harvest_p2p_address "$k"
 				[ "$m" = - ] || { echo "$m" > "$ETC/auto_mode.$k"; say "анти-DPI авто: способ $m работает ($k)"; }
 				return 0
 			fi
@@ -924,9 +1343,17 @@ upgrade_check() {  # скачать install.sh + подпись с зеркал,
 	return 1
 }
 
-upgrade_available() {  # есть версия новее нашей (на зеркале другая - значит новее: туда выкладываем только вперёд)
+ver_gt() {  # 0 если $1 строго новее $2 (по числовым частям через точку, напр. 1.6.0 > 1.5.9.5)
+	awk -v a="$1" -v b="$2" 'BEGIN{
+		na=split(a,pa,"."); nb=split(b,pb,"."); n=(na>nb?na:nb)
+		for(i=1;i<=n;i++){va=(i<=na?pa[i]+0:0); vb=(i<=nb?pb[i]+0:0); if(va!=vb) exit (va>vb?0:1)}
+		exit 1
+	}'
+}
+
+upgrade_available() {  # есть версия строго новее нашей (чтобы 1.6.0 не предлагала откат на 1.5.9.5)
 	set -- $(cat "$ETC/upgrade.state" 2>/dev/null)
-	[ "${4:-}" = ok ] && [ "${3:-}" != "$(pkg_version)" ] && [ "${3:-}" != - ]
+	[ "${4:-}" = ok ] && [ "${3:-}" != - ] && ver_gt "${3:-}" "$(pkg_version)"
 }
 
 upgrade_maybe_check() {  # раз в сутки, тихо (в цикле сторожа и при ожидании устройств)
@@ -1418,7 +1845,7 @@ cmd_run() {  # передний план, не выходит: сторож ту
 	if [ -n "$SUB_URL" ] && [ -n "$(find "$BUNDLE" -mmin +360 2>/dev/null)" ]; then
 		( cmd_update ) || say "подписка не обновилась, беру сохранённую"
 	fi
-	[ -f "$BUNDLE" ] || die "нет подписки: cattunnel import <ссылка> <ключ>"
+	has_any_bundle || die "нет подписки и ключей: cattunnel import / add-link"
 	if ! on_demand || engine_running; then hold_rules; fi
 	# Rebuild the persistent barrier under the temporary one when TUN_DEV changed.
 	if command -v tun_guard >/dev/null 2>&1; then tun_guard off "$TUN_DEV"; fi
@@ -1431,26 +1858,38 @@ cmd_run() {  # передний план, не выходит: сторож ту
 	# DEVICES выключили - снять его правила; включили - kill switch для устройств уже до подключения
 	if [ "$MODE" = tun ] && [ -n "$DEVICES" ]; then devices_apply on "$SERVER"; else devices_apply off; fi
 	active=$SERVER
+	[ -n "$active" ] || active=$(servers | head -n 1 || true)
 	failed_round=0
 	if on_demand; then wait_devices; fi
 	while :; do
-		echo "$active" > "$RUN/active"
-		if connect "$active"; then
-			say "подключено: $active"
+		if [ "$CHAIN" = on ] && [ -n "$CHAIN_HOP1" ] && [ -n "$CHAIN_HOP2" ]; then
+			echo "$CHAIN_HOP1->$CHAIN_HOP2" > "$RUN/active"
+			conn_ok=0
+			connect_chain "$CHAIN_HOP1" "$CHAIN_HOP2" && conn_ok=1
+			dns_target=$CHAIN_HOP2
+		else
+			echo "$active" > "$RUN/active"
+			conn_ok=0
+			connect "$active" && conn_ok=1
+			dns_target=$active
+		fi
+		if [ "$conn_ok" = 1 ]; then
+			say "подключено: $(cat "$RUN/active")"
 			# IPv6 туннеля известен только теперь - NAT66 (firewall) ставится, если сервер его дал
 			[ "$MODE" != tun ] || firewall on >/dev/null 2>&1 || true
-			if [ "$MODE" = tun ] && [ -n "$DEVICES" ]; then devices_apply on "$active"
-			elif [ "$MODE" = tun ] && [ "$DNS" = tunnel ]; then dns_apply on "$active"; fi
+			if [ "$MODE" = tun ] && [ -n "$DEVICES" ]; then devices_apply on "$dns_target"
+			elif [ "$MODE" = tun ] && [ "$DNS" = tunnel ]; then dns_apply on "$dns_target"; fi
 			failed_round=0
 			fails=0; on_backup=0; crashed=1
-			while kill -0 "$PID" 2>/dev/null; do
+			while kill -0 "$PID" 2>/dev/null && { [ -z "$PID_HOP1" ] || kill -0 "$PID_HOP1" 2>/dev/null; }; do
 				nap "$CHECK_EVERY"
 				trim_log
 				if probe; then
 					fails=0
 					release_pending_after_probe
+					[ "$CHAIN" = on ] || harvest_p2p_address "$active"
 				else fails=$((fails + 1)); fi
-				[ "$MODE" = tun ] && devices_check "$active"
+				[ "$MODE" = tun ] && devices_check "$dns_target"
 				# по требованию: устройства молчат IDLE_STOP секунд - гасим туннель и ждём их снова
 				if on_demand; then
 					pk=$(dev_packets)
@@ -1472,7 +1911,7 @@ cmd_run() {  # передний план, не выходит: сторож ту
 				fi
 				upgrade_maybe_check
 				[ "$fails" -ge "$CHECK_FAILS" ] && { crashed=0; say "$active: нет интернета через туннель $((CHECK_EVERY * CHECK_FAILS)) с"; break; }
-				if [ "$active" != "$SERVER" ]; then
+				if [ "$CHAIN" != on ] && [ "$active" != "$SERVER" ]; then
 					on_backup=$((on_backup + CHECK_EVERY))
 					[ "$on_backup" -ge "$BACK_AFTER" ] && { say "пробую вернуться на $SERVER"; stop_engine; active=$SERVER; continue 2; }
 				fi
@@ -1486,8 +1925,6 @@ cmd_run() {  # передний план, не выходит: сторож ту
 		# Пропал сам интернет (не сервер) - менять сервер бессмысленно: ждать на этом же.
 		if ! wan_ok; then
 			say "нет интернета у роутера - жду на $active ($WAN_WHY)"
-			# Ждать не дольше 5 минут: проверка могла ошибиться, а тогда вечное ожидание
-			# хуже лишней попытки. Каждую минуту - строка в журнал с причиной.
 			waited=0
 			while ! wan_ok && [ "$waited" -lt 300 ]; do
 				nap 15; waited=$((waited + 15))
@@ -1496,9 +1933,8 @@ cmd_run() {  # передний план, не выходит: сторож ту
 			if [ "$waited" -ge 300 ]; then say "ждал 5 минут, пробую подключиться всё равно"; else say "интернет вернулся"; fi
 			continue
 		fi
-		if [ "$FAILOVER" = on ]; then
+		if [ "$CHAIN" != on ] && [ "$FAILOVER" = on ] && ! is_p2p "$SERVER"; then
 			active=$(next_server "$active")
-			# Прошли весь круг - пауза, чтобы не долбить «замороженные» адреса.
 			if [ "$active" = "$SERVER" ]; then
 				failed_round=$((failed_round + 1))
 				say "ни один сервер не ответил, пауза $((60 * failed_round)) с"
@@ -1539,36 +1975,398 @@ jstr() {  # строка -> JSON-строка
 
 engine_running() { pgrep -f "^$ENGINE" >/dev/null 2>&1; }
 
+home_installed() { [ -x "$HOME_BIN" ]; }
+home_running() { pgrep -f "^$HOME_BIN run" >/dev/null 2>&1; }
+home_enabled() { [ -f "$HOME_DIR/enabled" ]; }
+
+home_load() {
+	HOME_NAME="Дом"
+	HOME_PORT=4433
+	HOME_HOST="home.cattunnel.local"
+	HOME_USER="home"
+	HOME_PASS=""
+	HOME_RENDEZVOUS=""
+	HOME_KNOWN=""
+	HOME_MASK="on"
+	HOME_ANNOUNCE_LOCAL="on"
+	HOME_ALLOW_LAN="off"
+	HOME_RENDEZVOUS_VIA="direct"
+	if [ -f "$HOME_CONF" ]; then
+		while IFS= read -r hl || [ -n "$hl" ]; do
+			case "$hl" in
+				HOME_*=\'*\')
+					hn=${hl%%=*}; hv=${hl#*=}; hv=${hv#\'}; hv=${hv%\'}
+					case "$hn" in *[!A-Za-z0-9_]*) continue ;; esac
+					case "$hv" in *\'*) continue ;; esac
+					eval "$hn=\$hv" ;;
+			esac
+		done < "$HOME_CONF"
+	fi
+}
+
+home_save_conf() {
+	umask 077
+	mkdir -p "$HOME_DIR"
+	{
+		printf "HOME_NAME='%s'\n" "$HOME_NAME"
+		printf "HOME_PORT='%s'\n" "$HOME_PORT"
+		printf "HOME_HOST='%s'\n" "$HOME_HOST"
+		printf "HOME_USER='%s'\n" "$HOME_USER"
+		printf "HOME_PASS='%s'\n" "$HOME_PASS"
+		printf "HOME_RENDEZVOUS='%s'\n" "$HOME_RENDEZVOUS"
+		printf "HOME_KNOWN='%s'\n" "$HOME_KNOWN"
+		printf "HOME_MASK='%s'\n" "$HOME_MASK"
+		printf "HOME_ANNOUNCE_LOCAL='%s'\n" "$HOME_ANNOUNCE_LOCAL"
+		printf "HOME_ALLOW_LAN='%s'\n" "$HOME_ALLOW_LAN"
+		printf "HOME_RENDEZVOUS_VIA='%s'\n" "$HOME_RENDEZVOUS_VIA"
+	} > "$HOME_CONF.new"
+	chmod 600 "$HOME_CONF.new"
+	mv "$HOME_CONF.new" "$HOME_CONF"
+}
+
+home_ensure_init() {
+	home_installed || die "пакет cattunnel-home не установлен (sh install.sh --home)"
+	home_load
+	umask 077
+	mkdir -p "$HOME_DIR"
+	if [ ! -s "$HOME_DIR/p2p.key" ]; then
+		"$HOME_BIN" keygen > "$HOME_DIR/p2p.key.new" || die "не удалось создать P2P-ключ"
+		chmod 600 "$HOME_DIR/p2p.key.new"
+		mv "$HOME_DIR/p2p.key.new" "$HOME_DIR/p2p.key"
+	fi
+	if [ -z "$HOME_PASS" ]; then
+		HOME_PASS=$(rand_hex 16)
+		[ -n "$HOME_PASS" ] || die "не удалось сгенерировать пароль дома"
+		home_save_conf
+	fi
+	if [ ! -s "$HOME_DIR/cert.pem" ] || [ ! -s "$HOME_DIR/key.pem" ]; then
+		"$HOME_BIN" gen-cert "$HOME_DIR/cert.pem" "$HOME_DIR/key.pem" "$HOME_HOST" || die "не удалось создать сертификат"
+	fi
+	home_write_configs
+}
+
+home_toml_addr_array() {  # space-separated IP:port -> ["a", "b"]
+	printf '%s\n' "$1" | tr ' ,' '\n' | awk 'NF && !seen[$0]++ { printf "%s\"%s\"", (n++ ? ", " : ""), $0 }'
+}
+
+home_write_configs() {
+	home_load
+	hp2p_key=$(cat "$HOME_DIR/p2p.key" 2>/dev/null | head -n 1 || true)
+	[ -n "$hp2p_key" ] || return 0
+	umask 077
+	cat > "$HOME_DIR/credentials.toml.new" <<-EOF
+		[[client]]
+		username = "$HOME_USER"
+		password = "$HOME_PASS"
+	EOF
+	chmod 600 "$HOME_DIR/credentials.toml.new"
+	mv "$HOME_DIR/credentials.toml.new" "$HOME_DIR/credentials.toml"
+
+	cat > "$HOME_DIR/hosts.toml.new" <<-EOF
+		[[main_hosts]]
+		hostname = "$HOME_HOST"
+		cert_chain_path = "$HOME_DIR/cert.pem"
+		private_key_path = "$HOME_DIR/key.pem"
+	EOF
+	chmod 600 "$HOME_DIR/hosts.toml.new"
+	mv "$HOME_DIR/hosts.toml.new" "$HOME_DIR/hosts.toml"
+
+	# Важно: rendezvous всегда пишется массивом [...], чтобы у каждой службы был свой HKDF-ключ
+	# (требование CatTunnel 1.6 для Android/Desktop: tag 0x7A = 1).
+	rv_arr=$(home_toml_addr_array "$HOME_RENDEZVOUS")
+	kn_arr=$(home_toml_addr_array "$HOME_KNOWN")
+	cat > "$HOME_DIR/vpn.toml.new" <<-EOF
+		listen_address = "[::]:$HOME_PORT"
+		ipv6_available = true
+		allow_private_network_connections = $([ "$HOME_ALLOW_LAN" = on ] && echo true || echo false)
+		credentials_file = "$HOME_DIR/credentials.toml"
+
+		[forward_protocol.direct]
+
+		[listen_protocols.quic]
+
+		[p2p]
+		rendezvous = [$rv_arr]
+		key = "$hp2p_key"
+		addresses = [$kn_arr]
+		announce_local = $([ "$HOME_ANNOUNCE_LOCAL" = off ] && echo false || echo true)
+	EOF
+	chmod 600 "$HOME_DIR/vpn.toml.new"
+	mv "$HOME_DIR/vpn.toml.new" "$HOME_DIR/vpn.toml"
+}
+
+home_validate_addrs() {  # label list -> 0 or die
+	hlbl=$1; hlist=$2; hcnt=0
+	for ha in $(printf '%s' "$hlist" | tr ',' ' '); do
+		[ -n "$ha" ] || continue
+		hcnt=$((hcnt + 1))
+		[ "$hcnt" -le 4 ] || die "$hlbl: максимум 4 адреса"
+		printf '%s\n' "$ha" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$|^\[[0-9A-Fa-f:]+\]:[0-9]{1,5}$' || \
+			die "$hlbl: неверный адрес «$ha» (нужен IP:порт или [IPv6]:порт)"
+		hp=${ha##*:}
+		[ "$hp" -ge 1 ] && [ "$hp" -le 65535 ] || die "$hlbl: порт 1..65535 ($ha)"
+	done
+}
+
+home_fw() {  # on|off: открыть UDP-порт дома (cattunnel-home) в iptables INPUT (Entware/Keenetic)
+	[ ! -f /etc/openwrt_release ] || return 0
+	command -v iptables >/dev/null 2>&1 || return 0
+	home_load
+	hp=${2:-${HOME_PORT:-4433}}
+	case "$hp" in ''|*[!0-9]*) return 0 ;; esac
+	iptables -D INPUT -p udp --dport "$hp" -j ACCEPT 2>/dev/null || true
+	if [ "$1" = on ]; then
+		iptables -I INPUT 1 -p udp --dport "$hp" -j ACCEPT 2>/dev/null || true
+	fi
+	return 0
+}
+
+home_daemon_start() {
+	home_ensure_init
+	home_load
+	[ -n "$HOME_RENDEZVOUS" ] || [ -n "$HOME_KNOWN" ] || die "укажите хотя бы одну службу знакомства или внешний адрес (cattunnel home set HOME_RENDEZVOUS ...)"
+	home_fw on "$HOME_PORT"
+	if [ -x /etc/init.d/cattunnel-home ]; then
+		/etc/init.d/cattunnel-home enable >/dev/null 2>&1 || true
+		/etc/init.d/cattunnel-home restart
+	else
+		home_daemon_stop_local
+		mkdir -p "$RUN"
+		( while [ -f "$HOME_DIR/enabled" ]; do "$HOME_BIN" run "$HOME_DIR/vpn.toml" "$HOME_DIR/hosts.toml" --logfile "$HOME_LOG" --jobs 2 >> "$HOME_LOG" 2>&1 || true; sleep 5; done ) </dev/null >/dev/null 2>&1 &
+		echo $! > "$HOME_PIDF"
+	fi
+}
+
+home_daemon_stop_local() {
+	if [ -f "$HOME_PIDF" ]; then kill "$(cat "$HOME_PIDF")" 2>/dev/null || true; rm -f "$HOME_PIDF"; fi
+	for p in $(pgrep -f "^$HOME_BIN run" 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+	i=0; while home_running && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
+	for p in $(pgrep -f "^$HOME_BIN run" 2>/dev/null); do kill -9 "$p" 2>/dev/null || true; done
+}
+
+home_daemon_stop() {
+	if [ -x /etc/init.d/cattunnel-home ]; then
+		/etc/init.d/cattunnel-home stop >/dev/null 2>&1 || true
+		/etc/init.d/cattunnel-home disable >/dev/null 2>&1 || true
+	fi
+	home_daemon_stop_local
+	home_fw off
+}
+
+cmd_home() {
+	case "${1:-status}" in
+	setup)
+		home_ensure_init
+		echo "дом (P2P) инициализирован: $HOME_DIR" ;;
+	set)
+		shift
+		{ [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ]; } || die "cattunnel home set <ИМЯ> <значение> ..."
+		home_ensure_init
+		home_load
+		old_host=$HOME_HOST
+		old_port=$HOME_PORT
+		while [ $# -ge 2 ]; do
+			hk=$1; hv=$2; shift 2
+			case "$hv" in *"'"*|*'
+'*) die "недопустимое значение для $hk" ;; esac
+			case "$hk" in
+				HOME_NAME) [ -n "$hv" ] && [ "${#hv}" -le 64 ] || die "HOME_NAME: 1..64 символов"; HOME_NAME=$hv ;;
+				HOME_PORT) case "$hv" in ''|*[!0-9]*) die "HOME_PORT: число 1024..65535" ;; esac
+					[ "$hv" -ge 1024 ] && [ "$hv" -le 65535 ] || die "HOME_PORT: 1024..65535"; HOME_PORT=$hv ;;
+				HOME_HOST) printf '%s' "$hv" | grep -Eq '^[A-Za-z0-9.-]{1,128}$' || die "HOME_HOST: только латиница, цифры, точки и дефис"; HOME_HOST=$hv ;;
+				HOME_USER) printf '%s' "$hv" | grep -Eq '^[A-Za-z0-9._-]{1,32}$' || die "HOME_USER: латиница/цифры, 1..32"; HOME_USER=$hv ;;
+				HOME_RENDEZVOUS) home_validate_addrs "Службы знакомства" "$hv"; HOME_RENDEZVOUS=$(printf '%s' "$hv" | tr ',' ' ' | awk '{$1=$1; print}') ;;
+				HOME_KNOWN) home_validate_addrs "Внешние адреса" "$hv"; HOME_KNOWN=$(printf '%s' "$hv" | tr ',' ' ' | awk '{$1=$1; print}') ;;
+				HOME_MASK) case "$hv" in on|off) HOME_MASK=$hv ;; *) die "HOME_MASK: on|off" ;; esac ;;
+				HOME_ANNOUNCE_LOCAL) case "$hv" in on|off) HOME_ANNOUNCE_LOCAL=$hv ;; *) die "HOME_ANNOUNCE_LOCAL: on|off" ;; esac ;;
+				HOME_ALLOW_LAN) case "$hv" in on|off) HOME_ALLOW_LAN=$hv ;; *) die "HOME_ALLOW_LAN: on|off" ;; esac ;;
+				HOME_RENDEZVOUS_VIA) case "$hv" in direct|vpn) HOME_RENDEZVOUS_VIA=$hv ;; *) die "HOME_RENDEZVOUS_VIA: direct|vpn" ;; esac ;;
+				*) die "неизвестная настройка дома: $hk" ;;
+			esac
+		done
+		home_save_conf
+		if [ "$HOME_HOST" != "$old_host" ]; then
+			"$HOME_BIN" gen-cert "$HOME_DIR/cert.pem" "$HOME_DIR/key.pem" "$HOME_HOST" || die "не удалось перевыпустить сертификат"
+		fi
+		home_write_configs
+		if [ "$HOME_PORT" != "$old_port" ]; then home_fw off "$old_port"; fi
+		if home_enabled && { [ -n "$HOME_RENDEZVOUS" ] || [ -n "$HOME_KNOWN" ]; }; then
+			home_daemon_start
+		fi
+		echo "настройки дома (P2P) сохранены" ;;
+	on)
+		home_ensure_init
+		home_load
+		[ -n "$HOME_RENDEZVOUS" ] || [ -n "$HOME_KNOWN" ] || die "укажите хотя бы одну службу знакомства или внешний адрес перед включением"
+		touch "$HOME_DIR/enabled"
+		home_daemon_start
+		echo "дом (P2P) включён на UDP :$HOME_PORT" ;;
+	off)
+		rm -f "$HOME_DIR/enabled"
+		home_daemon_stop
+		echo "дом (P2P) выключен" ;;
+	restart)
+		home_ensure_init
+		if home_enabled; then home_daemon_start; echo "дом (P2P) перезапущен"; else echo "дом (P2P) выключен"; fi ;;
+	start-daemon)
+		home_daemon_start ;;
+	stop-daemon)
+		home_daemon_stop_local ;;
+	fw)
+		if home_enabled; then home_fw on; else home_fw off; fi ;;
+	regen-key)
+		home_ensure_init
+		home_load
+		"$HOME_BIN" keygen > "$HOME_DIR/p2p.key.new" || die "не удалось создать P2P-ключ"
+		chmod 600 "$HOME_DIR/p2p.key.new"
+		mv "$HOME_DIR/p2p.key.new" "$HOME_DIR/p2p.key"
+		HOME_PASS=$(rand_hex 16)
+		[ -n "$HOME_PASS" ] || die "не удалось сгенерировать пароль дома"
+		home_save_conf
+		home_write_configs
+		if home_enabled; then home_daemon_start; fi
+		echo "P2P-ключ и пароль обновлены" ;;
+	regen-cert)
+		home_ensure_init
+		home_load
+		"$HOME_BIN" gen-cert "$HOME_DIR/cert.pem" "$HOME_DIR/key.pem" "$HOME_HOST" || die "не удалось перевыпустить сертификат"
+		home_write_configs
+		if home_enabled; then home_daemon_start; fi
+		echo "сертификат перевыпущен" ;;
+	link)
+		home_ensure_init
+		home_load
+		[ -n "$HOME_RENDEZVOUS" ] || [ -n "$HOME_KNOWN" ] || die "не заданы службы знакомства и внешние адреса"
+		"$HOME_BIN" link "$HOME_DIR/vpn.toml" "$HOME_DIR/hosts.toml" --name "$HOME_NAME" --mask "$([ "$HOME_MASK" = off ] && echo false || echo true)" ;;
+	log)
+		tail -n "${2:-80}" "$HOME_LOG" 2>/dev/null || true ;;
+	install)
+		if home_installed; then echo "cattunnel-home уже установлен: $("$HOME_BIN" --version 2>/dev/null | head -n 1)"; return 0; fi
+		if [ -f "$RUN/home-install.pid" ] && kill -0 "$(cat "$RUN/home-install.pid" 2>/dev/null)" 2>/dev/null; then
+			echo "установка cattunnel-home уже идёт; ход — в $ETC/home-install.log"
+			return 0
+		fi
+		upgrade_check || die "не удалось скачать подписанный install.sh: $(cut -d' ' -f4- "$ETC/upgrade.state" 2>/dev/null)"
+		m=$(cat "$RUN/upgrade/mirror")
+		cp "$RUN/upgrade/install.sh" "$ETC/home-install.sh"
+		mkdir -p "$RUN"
+		( trap '' HUP; sh "$ETC/home-install.sh" --home-only --from "$m"; rc=$?; rm -f "$RUN/home-install.pid"; exit $rc ) < /dev/null > "$ETC/home-install.log" 2>&1 &
+		echo $! > "$RUN/home-install.pid"
+		echo "ставлю модуль cattunnel-home (ход — в $ETC/home-install.log)" ;;
+	install-log)
+		tail -n "${2:-80}" "$ETC/home-install.log" 2>/dev/null || true ;;
+	uninstall)
+		rm -f "$HOME_DIR/enabled"
+		home_daemon_stop
+		if [ -f /etc/openwrt_release ] && command -v apk >/dev/null 2>&1 && [ -d /etc/apk ]; then
+			apk del cattunnel-home >/dev/null 2>&1 || die "не удалось удалить пакет cattunnel-home через apk"
+		elif command -v opkg >/dev/null 2>&1; then
+			opkg remove cattunnel-home >/dev/null 2>&1 || die "не удалось удалить пакет cattunnel-home через opkg"
+		elif [ -x /opt/bin/opkg ]; then
+			/opt/bin/opkg remove cattunnel-home >/dev/null 2>&1 || die "не удалось удалить пакет cattunnel-home через Entware opkg"
+		else
+			die "не найден пакетный менеджер (apk/opkg) для удаления cattunnel-home"
+		fi
+		echo "модуль cattunnel-home удалён (настройки в $HOME_DIR сохранены)" ;;
+	status)
+		if ! home_installed; then echo "cattunnel-home не установлен (cattunnel home install или sh install.sh --home)"; return 0; fi
+		home_load
+		if home_running; then echo "дом (P2P, экспериментальный режим): работает на UDP :$HOME_PORT"
+		elif home_enabled; then echo "дом (P2P): включён, но процесс не запущен"
+		else echo "дом (P2P): выключен"; fi ;;
+	*) die "cattunnel home setup|set|on|off|restart|link|regen-key|regen-cert|install|install-log|uninstall|status|log" ;;
+	esac
+}
+
 cmd_json() {
 	case "${1:-}" in
 	status)
 		name=""; auto=0
 		active=$(cat "$RUN/active" 2>/dev/null || true)
 		cur=${active:-$SERVER}
-		if [ -f "$BUNDLE" ] && [ -n "$cur" ]; then
-			line=$(grep "^@server $cur " "$BUNDLE" || true)
+		if [ -n "$cur" ]; then
+			line=$(server_line "$cur" || true)
 			[ -n "$line" ] && name=$(b64url_decode "$(echo "$line" | cut -d' ' -f3)")
 			echo "$line" | grep -q 'auto=1' && auto=1
 		fi
 		age=-1; [ -f "$BUNDLE" ] && age=$(( ($(date +%s) - $(date -r "$BUNDLE" +%s)) / 60 ))
 		ver=$("$ENGINE" --version 2>/dev/null | head -n 1 || true)
+		mcnt=$(grep -c '^@server ' "$MANUAL_BUNDLE" 2>/dev/null || echo 0)
+		h1_run=false
+		if [ -f "$RUN/hop1.pid" ] && kill -0 "$(cat "$RUN/hop1.pid" 2>/dev/null)" 2>/dev/null; then h1_run=true; fi
+		p2pf=$(last_p2p_failure)
 		printf '{"running":%s,"server":%s,"active":%s,"failover":%s,"server_name":%s,"mode":%s,"socks":%s,"tun_dev":%s,' \
 			"$(engine_running && echo true || echo false)" "$(jstr "$SERVER")" "$(jstr "$active")" \
 			"$([ "$FAILOVER" = on ] && echo true || echo false)" "$(jstr "$name")" \
 			"$(jstr "$MODE")" "$(jstr "$SOCKS")" "$(jstr "$TUN_DEV")"
-		printf '"killswitch":%s,"mtu":%s,"ru_direct":%s,"dns":%s,"ovr_tls":%s,"ovr_dpi":%s,"ovr_desync":%s,"ovr_padding":%s,"ovr_quic":%s,"loglevel":%s,' \
-			"$([ "$KILLSWITCH" = off ] && echo false || echo true)" "$(jstr "$MTU")" "$([ "$RU_DIRECT" = off ] && echo false || echo true)" \
-			"$(jstr "$DNS")" "$(jstr "$OVR_TLS")" "$(jstr "$OVR_DPI")" "$(jstr "$OVR_DESYNC")" "$(jstr "$OVR_PADDING")" "$(jstr "$OVR_QUIC")" "$(jstr "$LOGLEVEL")"
+		printf '"killswitch":%s,"pq_tls":%s,"chain":%s,"chain_hop1":%s,"chain_hop2":%s,"hop1_running":%s,' \
+			"$([ "$KILLSWITCH" = off ] && echo false || echo true)" \
+			"$([ "$PQ_TLS" = off ] && echo false || echo true)" \
+			"$([ "$CHAIN" = on ] && echo true || echo false)" \
+			"$(jstr "$CHAIN_HOP1")" "$(jstr "$CHAIN_HOP2")" "$h1_run"
+		printf '"mtu":%s,"ru_direct":%s,"dns":%s,"ovr_tls":%s,"ovr_dpi":%s,"ovr_desync":%s,"ovr_padding":%s,"ovr_quic":%s,' \
+			"$(jstr "$MTU")" "$([ "$RU_DIRECT" = off ] && echo false || echo true)" \
+			"$(jstr "$DNS")" "$(jstr "$OVR_TLS")" "$(jstr "$OVR_DPI")" "$(jstr "$OVR_DESYNC")" "$(jstr "$OVR_PADDING")" "$(jstr "$OVR_QUIC")"
+		printf '"ovr_pad_mode":%s,"ovr_pad_scheme":%s,"ovr_xhttp_tls_pad":%s,"ovr_upload_frame":%s,"ovr_keepalive":%s,"ovr_keepalive_sig":%s,"ovr_lifetime":%s,"ovr_p2p_mask":%s,"loglevel":%s,' \
+			"$(jstr "$OVR_PAD_MODE")" "$(jstr "$OVR_PAD_SCHEME")" "$(jstr "$OVR_XHTTP_TLS_PAD")" "$(jstr "$OVR_UPLOAD_FRAME")" \
+			"$(jstr "$OVR_KEEPALIVE")" "$(jstr "$OVR_KEEPALIVE_SIG")" "$(jstr "$OVR_LIFETIME")" "$(jstr "$OVR_P2P_MASK")" "$(jstr "$LOGLEVEL")"
 		set -- $(cat "$ETC/upgrade.state" 2>/dev/null)
 		printf '"version":%s,"update":%s,"update_checked":%s,' "$(jstr "$(pkg_version)")" \
 			"$(if upgrade_available; then jstr "${3:-}"; else echo null; fi)" "${1:-0}"
 		printf '"waiting_devices":%s,' "$( [ "$(cat "$RUN/state" 2>/dev/null)" = idle ] && [ -f "$RUN/run.pid" ] && kill -0 "$(cat "$RUN/run.pid")" 2>/dev/null && echo true || echo false)"
 		printf '"idle_stop":%s,' "${IDLE_STOP:-0}"
-		printf '"devices":%s,"devices_active":%s,"ru_networks":%s,' "$(jstr "$DEVICES")" "$(grep -c . "$RUN/devices.on" 2>/dev/null || echo 0)" "$(grep -c . "$ETC/ru.cidr" 2>/dev/null || echo 0)"
+		printf '"devices":%s,"devices_active":%s,"ru_networks":%s,"manual_count":%s,"p2p_failure":%s,' \
+			"$(jstr "$DEVICES")" "$(grep -c . "$RUN/devices.on" 2>/dev/null || echo 0)" "$(grep -c . "$ETC/ru.cidr" 2>/dev/null || echo 0)" \
+			"$mcnt" "$(jstr "$p2pf")"
+		printf '"home_installed":%s,"home_running":%s,"home_enabled":%s,' \
+			"$(home_installed && echo true || echo false)" "$(home_running && echo true || echo false)" "$(home_enabled && echo true || echo false)"
 		printf '"auto":%s,"auto_mode":%s,"subscription":%s,"key":%s,"bundle_age_min":%s,"engine":%s}\n' \
 			"$([ $auto = 1 ] && echo true || echo false)" "$(jstr "$(grep -x '[123]' "$ETC/auto_mode.$cur" 2>/dev/null || true)")" \
 			"$([ -n "$SUB_URL" ] && echo true || echo false)" "$([ -s "$KEY" ] && echo true || echo false)" \
 			"$age" "$(jstr "$ver")"
+		;;
+	home)
+		hinst=false
+		if [ -f "$RUN/home-install.pid" ] && kill -0 "$(cat "$RUN/home-install.pid" 2>/dev/null)" 2>/dev/null; then hinst=true; fi
+		if ! home_installed; then
+			printf '{"installed":false,"installing":%s,"running":false,"enabled":false}\n' "$hinst"
+			return 0
+		fi
+		home_ensure_init >/dev/null 2>&1 || true
+		home_load
+		hver=$("$HOME_BIN" --version 2>/dev/null | head -n 1 || echo "cattunnel-home")
+		hkey=$(cat "$HOME_DIR/p2p.key" 2>/dev/null | head -n 1 || true)
+		hlink=""; herr=""
+		if [ -n "$HOME_RENDEZVOUS" ] || [ -n "$HOME_KNOWN" ]; then
+			hlink=$("$HOME_BIN" link "$HOME_DIR/vpn.toml" "$HOME_DIR/hosts.toml" --name "$HOME_NAME" --mask "$([ "$HOME_MASK" = off ] && echo false || echo true)" 2>/dev/null || true)
+			[ -n "$hlink" ] || herr="Не удалось собрать ссылку дома — проверьте адреса и порт."
+		else
+			herr="Укажите хотя бы одну службу знакомства (IP:порт) или внешний адрес, затем нажмите «Сохранить настройки»."
+		fi
+		printf '{"installed":true,"running":%s,"enabled":%s,"version":%s,"name":%s,"hostname":%s,"port":%s,"username":%s,"mask":%s,"announce_local":%s,"allow_lan":%s,"rendezvous_via":%s,' \
+			"$(home_running && echo true || echo false)" "$(home_enabled && echo true || echo false)" \
+			"$(jstr "$hver")" "$(jstr "$HOME_NAME")" "$(jstr "$HOME_HOST")" "${HOME_PORT:-4433}" "$(jstr "$HOME_USER")" \
+			"$([ "$HOME_MASK" = off ] && echo false || echo true)" \
+			"$([ "$HOME_ANNOUNCE_LOCAL" = off ] && echo false || echo true)" \
+			"$([ "$HOME_ALLOW_LAN" = on ] && echo true || echo false)" \
+			"$(jstr "${HOME_RENDEZVOUS_VIA:-direct}")"
+		printf '"rendezvous":['
+		rfirst=1
+		for ra in $HOME_RENDEZVOUS; do
+			[ $rfirst = 1 ] || printf ','; rfirst=0
+			dk=""
+			if [ -n "$hkey" ]; then
+				dk=$(printf '%s\n' "$hkey" | "$HOME_BIN" derive-key "$ra" 2>/dev/null | head -n 1 || true)
+			fi
+			printf '{"addr":%s,"derived_key":%s}' "$(jstr "$ra")" "$(jstr "$dk")"
+		done
+		printf '],"known_addresses":['
+		kfirst=1
+		for ka in $HOME_KNOWN; do
+			[ $kfirst = 1 ] || printf ','; kfirst=0
+			printf '%s' "$(jstr "$ka")"
+		done
+		printf '],"link":%s,"error":%s}\n' "$(jstr "$hlink")" "$(jstr "$herr")"
 		;;
 	leases)  # устройства в сети: аренды DHCP + соседи без аренды (статический адрес) - для выбора DEVICES
 		{
@@ -1585,38 +2383,63 @@ cmd_json() {
 			echo ']'
 		} ;;
 	servers)
-		[ -f "$BUNDLE" ] || { echo '[]'; return 0; }
+		has_any_bundle || { echo '[]'; return 0; }
 		first=1; printf '['
-		sed -n 's/^@server \([^ ]*\) \([^ ]*\) auto=\([01]\).*/\1 \2 \3/p' "$BUNDLE" | while read -r k n a; do
-			addr=$(section "$k" | sed -n 's/^addresses = \["\([^"]*\)".*/\1/p')
+		for b in $(all_bundles); do
+			src_tag="sub"; [ "$b" = "$MANUAL_BUNDLE" ] && src_tag="manual"
+			sed -n "s/^@server \([^ ]*\) \([^ ]*\) auto=\([01]\)\(.*\)/\1 \2 \3 $src_tag \4/p" "$b"
+		done | awk '!seen[$1]++' | while read -r k n a src rest; do
+			sec_k=$(section "$k")
+			addr=$(printf '%s\n' "$sec_k" | sed -n 's/^addresses = \["\([^"]*\)".*/\1/p')
 			[ $first = 1 ] || printf ','
 			first=0
 			sk=$(skey "$k")
 			eval "o_tls=\${SRV_${sk}_TLS:-} o_dpi=\${SRV_${sk}_DPI:-} o_des=\${SRV_${sk}_DESYNC:-} o_pad=\${SRV_${sk}_PADDING:-} o_quic=\${SRV_${sk}_QUIC:-}"
-			printf '{"ovr":{"var":%s,"tls":%s,"dpi":%s,"desync":%s,"padding":%s,"quic":%s},' "$(jstr "SRV_$sk")" \
-				"$(jstr "$o_tls")" "$(jstr "$o_dpi")" "$(jstr "$o_des")" "$(jstr "$o_pad")" "$(jstr "$o_quic")"
-			# что задаёт подписка: отпечаток, анти-DPI, маскировка, QUIC
-			sub=$(section "$k" | awk -v auto="$a" '
+			eval "o_pm=\${SRV_${sk}_PAD_MODE:-} o_ps=\${SRV_${sk}_PAD_SCHEME:-} o_xtp=\${SRV_${sk}_XHTTP_TLS_PAD:-} o_uf=\${SRV_${sk}_UPLOAD_FRAME:-} o_ka=\${SRV_${sk}_KEEPALIVE:-} o_ks=\${SRV_${sk}_KEEPALIVE_SIG:-} o_lf=\${SRV_${sk}_LIFETIME:-} o_p2m=\${SRV_${sk}_P2P_MASK:-}"
+			printf '{"ovr":{"var":%s,"tls":%s,"dpi":%s,"desync":%s,"padding":%s,"quic":%s,"pad_mode":%s,"pad_scheme":%s,"xhttp_tls_pad":%s,"upload_frame":%s,"keepalive":%s,"keepalive_sig":%s,"lifetime":%s,"p2p_mask":%s},' \
+				"$(jstr "SRV_$sk")" "$(jstr "$o_tls")" "$(jstr "$o_dpi")" "$(jstr "$o_des")" "$(jstr "$o_pad")" "$(jstr "$o_quic")" \
+				"$(jstr "$o_pm")" "$(jstr "$o_ps")" "$(jstr "$o_xtp")" "$(jstr "$o_uf")" "$(jstr "$o_ka")" "$(jstr "$o_ks")" "$(jstr "$o_lf")" "$(jstr "$o_p2m")"
+			sub=$(printf '%s\n' "$sec_k" | awk -v auto="$a" '
 				/^tls_profile = / { gsub(/"/, "", $3); tls = $3 }
+				/^upstream_protocol = / { gsub(/"/, "", $3); proto = $3 }
 				/^anti_dpi = true/ { dpi = "on" }
 				/^anti_dpi_mode = / { dpi = $3 }
 				/^anti_dpi_desync = / { sub(/^anti_dpi_desync = /, ""); gsub(/"/, ""); dpi = "custom"; des = $0 }
 				/^h2_padding_frames = / { pad = $3 }
 				/^block_quic = true/ { quic = "on" }
+				/^pad_mode = / { gsub(/"/, "", $3); pmode = $3 }
+				/^pad_scheme = / { sub(/^pad_scheme = /, ""); gsub(/"/, ""); pscheme = $0 }
+				/^xhttp_tls_pad = true/ { xtp = "on" }
+				/^xhttp_enable = true/ { xhttp = 1 }
+				/^(connect_upload_frame|xhttp_upload_frame) = / { gsub(/"/, "", $3); uframe = $3 }
+				/^keepalive_interval_secs = / { ka = $3 }
+				/^keepalive_signal = / { gsub(/"/, "", $3); kasig = $3 }
+				/^session_lifetime_secs = / { life = $3 }
+				/^\[endpoint\.cattail\]/ { cattail = 1 }
+				/^\[endpoint\.p2p\]/ { p2p = 1; in_p2p = 1 }
+				in_p2p && /^mask = false/ { p2pmask = "off" }
 				END {
 					if (auto == 1) dpi = "auto"
 					if (dpi == "on") dpi = "1"
 					gsub(/\\/, "\\\\", des); gsub(/"/, "\\\"", des)
-					printf "{\"tls\":\"%s\",\"dpi\":\"%s\",\"desync\":\"%s\",\"padding\":\"%s\",\"quic\":\"%s\"}", tls, (dpi == "" ? "off" : dpi), des, pad, (quic == "" ? "off" : quic)
+					gsub(/\\/, "\\\\", pscheme); gsub(/"/, "\\\"", pscheme)
+					printf "{\"tls\":\"%s\",\"proto\":\"%s\",\"dpi\":\"%s\",\"desync\":\"%s\",\"padding\":\"%s\",\"quic\":\"%s\",\"pad_mode\":\"%s\",\"pad_scheme\":\"%s\",\"xhttp_tls_pad\":\"%s\",\"upload_frame\":\"%s\",\"keepalive\":\"%s\",\"keepalive_sig\":\"%s\",\"lifetime\":\"%s\",\"xhttp\":%s,\"cattail\":%s,\"p2p\":%s,\"p2p_mask\":\"%s\"}",
+						tls, (proto == "" ? "http2" : proto), (dpi == "" ? "off" : dpi), des, pad, (quic == "" ? "off" : quic),
+						pmode, pscheme, (xtp == "" ? "off" : xtp), uframe, ka, kasig, life,
+						(xhttp ? "true" : "false"), (cattail ? "true" : "false"), (p2p ? "true" : "false"), (p2pmask == "" ? "on" : p2pmask)
 				}')
+			p2p_flag=false
+			if printf '%s\n' "$sec_k" | grep -q '^\[endpoint\.p2p\]'; then p2p_flag=true; fi
+			laddr=$(cat "$ETC/last_addr.$k" 2>/dev/null | head -n 1 || true)
 			printf '"sub":%s,' "$sub"
-			printf '"key":%s,"name":%s,"address":%s,"auto":%s,"selected":%s}' "$(jstr "$k")" \
+			printf '"key":%s,"name":%s,"address":%s,"auto":%s,"manual":%s,"p2p":%s,"last_addr":%s,"selected":%s}' "$(jstr "$k")" \
 				"$(jstr "$(b64url_decode "$n")")" "$(jstr "$addr")" "$([ "$a" = 1 ] && echo true || echo false)" \
+				"$([ "$src" = manual ] && echo true || echo false)" "$p2p_flag" "$(jstr "$laddr")" \
 				"$([ "$k" = "$SERVER" ] && echo true || echo false)"
 		done
 		printf ']\n'
 		;;
-	*) die "cattunnel json status|servers" ;;
+	*) die "cattunnel json status|servers|leases|doctor|direct|home" ;;
 	esac
 }
 
@@ -1987,10 +2810,15 @@ fi
 
 case "${1:-}" in
 	import) shift; cmd_import "$@" ;;
+	add-link) shift; cmd_add_link "$@" ;;
+	del-link) shift; cmd_del_link "$@" ;;
+	forget-addr) shift; cmd_forget_addr "$@" ;;
+	chain)  shift; cmd_chain "$@" ;;
+	home)   shift; cmd_home "$@" ;;
 	update) cmd_update ;;
 	list)   cmd_list ;;
 	use)    [ $# -eq 2 ] || die "cattunnel use <ключ сервера>"
-	        { [ -f "$BUNDLE" ] && grep -q "^@server $2 " "$BUNDLE"; } || die "сервера '$2' нет (cattunnel list)"
+	        server_line "$2" >/dev/null 2>&1 || die "сервера '$2' нет (cattunnel list)"
 	        save_setting SERVER "$2"; rm -f "$RUN/active"
 	        echo "выбран $2; перезапусти: cattunnel restart (OpenWrt: /etc/init.d/cattunnel restart)" ;;
 	set)    shift

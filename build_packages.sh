@@ -2,8 +2,9 @@
 # Пакеты CatTunnel для роутеров из готовых бинарников (engine/build_router.sh
 # + статический age): .ipk для OpenWrt (opkg, 23.05/24.10) и для Entware (Keenetic, ASUS Merlin).
 #
-#   ./build_packages.sh <версия> [arch...]     arch: aarch64 armv7 mipsel mips x86_64
-#   -> build/cattunnel_<версия>_openwrt-<arch>.ipk, cattunnel_<версия>_entware-<arch>.ipk, SHA256SUMS
+#   ./build_packages.sh <версия> [arch...]     arch: aarch64 armv7 x86_64 (опционально mipsel mips)
+#   -> build/cattunnel_<версия>_openwrt-<arch>.ipk, cattunnel_<версия>_entware-<arch>.ipk,
+#      build/cattunnel-home_<версия>_openwrt-<arch>.ipk, cattunnel-home_<версия>_entware-<arch>.ipk, SHA256SUMS
 #
 # Architecture: all - бинарники статические, подходят к любому варианту процессора семейства;
 # postinst сам проверяет, что ядро запускается, и иначе откатывает установку.
@@ -11,7 +12,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 VER=${1:?usage: build_packages.sh <версия> [arch...]}
 shift
-ARCHES=${*:-aarch64 armv7 mipsel}
+ARCHES=${*:-aarch64 armv7 x86_64}
 BIN=${ROUTER_BIN:-$HOME/tt-build/router-bin}
 OUT=$ROOT/build
 ENGINE_LICENSE=${ENGINE_LICENSE:-${TT_SRC:-$HOME/tt-build/TTC-beta}/LICENSE}
@@ -220,6 +221,57 @@ for A in $ARCHES; do
 		[ $FLAVOR = openwrt ] && mkapk "$d" cattunnel "libc curl kmod-tun" \
 			"CatTunnel for routers ($A) - TrustTunnel client with anti-DPI; SOCKS5 for mihomo or tun for the LAN" \
 			"$OUT/cattunnel-$(apkver "$VER")_openwrt25-$A.apk"
+
+		# Опциональный пакет cattunnel-home (экспериментальный режим P2P-дома) - собирается, если есть бинарник
+		if [ -x "$BIN/cattunnel-home-$A" ]; then
+			hd=$work/home-$FLAVOR-$A; rm -rf "$hd"; mkdir -p "$hd/control" "$hd/data"
+			if [ $FLAVOR = openwrt ]; then
+				install -Dm755 "$ROOT/openwrt/cattunnel-home/files/etc/init.d/cattunnel-home" "$hd/data/etc/init.d/cattunnel-home"
+				HDEPS="cattunnel, libc"
+			else
+				install -Dm755 "$ROOT/entware/cattunnel-home/opt/etc/init.d/S98cattunnel-home" "$hd/data/opt/etc/init.d/S98cattunnel-home"
+				HDEPS="cattunnel"
+			fi
+			install -Dm755 "$BIN/cattunnel-home-$A" "$hd/data$LIBX/cattunnel-home"
+			hsize=$(du -sk "$hd/data" | cut -f1)
+			hneed=$(( hsize + 1024 ))
+			cat > "$hd/control/control" <<-EOF
+				Package: cattunnel-home
+				Version: $VER
+				Depends: $HDEPS
+				Section: net
+				Architecture: all
+				Installed-Size: $((hsize * 1024))
+				Maintainer: CatTunnel
+				Description: CatTunnel P2P Home server for routers ($FLAVOR, $A) - experimental QUIC/HTTP3
+				 home endpoint behind NAT. Managed via cattunnel home or the web panel (Home P2P tab with QR).
+			EOF
+			cat > "$hd/control/postinst" <<-EOF
+				#!/bin/sh
+				[ -n "\${IPKG_INSTROOT:-}" ] && exit 0
+				if ! $LIBX/cattunnel-home --version >/dev/null 2>&1; then
+				  echo "cattunnel-home: бинарник не подходит для процессора \$(uname -m) (собран для $A)" >&2
+				  exit 1
+				fi
+				echo "cattunnel-home установлен (экспериментальный режим P2P). Откройте вкладку «Дом (P2P)» в панели или cattunnel home setup."
+				exit 0
+			EOF
+			cat > "$hd/control/prerm" <<-EOF
+				#!/bin/sh
+				$BINDIR/cattunnel home off >/dev/null 2>&1 || true
+				exit 0
+			EOF
+			chmod 755 "$hd/control/postinst" "$hd/control/prerm"
+			ipk "$hd" "$OUT/cattunnel-home_${VER}_$FLAVOR-$A.ipk"
+			echo "$OUT/cattunnel-home_${VER}_$FLAVOR-$A.ipk $(stat -c %s "$OUT/cattunnel-home_${VER}_$FLAVOR-$A.ipk")"
+			echo "home-$FLAVOR $A cattunnel-home_${VER}_$FLAVOR-$A.ipk $hneed" >> "$work/pkgs"
+			if [ $FLAVOR = openwrt ] && [ -x "$APK" ]; then
+				mkapk "$hd" cattunnel-home "cattunnel libc" \
+					"CatTunnel P2P Home server ($A) - experimental QUIC/HTTP3 home endpoint behind NAT" \
+					"$OUT/cattunnel-home-$(apkver "$VER")_openwrt25-$A.apk"
+				echo "home-openwrt25 $A cattunnel-home-$(apkver "$VER")_openwrt25-$A.apk $hneed" >> "$work/pkgs"
+			fi
+		fi
 	done
 done
 # LuCI (OpenWrt 23.05/24.10/25.12 - JS-страницы одинаковые): Службы → CatTunnel
@@ -265,7 +317,7 @@ chmod 755 "$OUT/install.sh"
 sh -n "$OUT/install.sh"
 echo "$OUT/install.sh $(stat -c %s "$OUT/install.sh")"
 
-(cd "$OUT" && sha256sum install.sh cattunnel_*.ipk luci-app-cattunnel_*.ipk $(ls *.apk 2>/dev/null) > SHA256SUMS)
+(cd "$OUT" && sha256sum install.sh cattunnel_*.ipk $(ls cattunnel-home_*.ipk 2>/dev/null) luci-app-cattunnel_*.ipk $(ls *.apk 2>/dev/null) > SHA256SUMS)
 # Подпись Ed25519 тем же ключом, что latest.json и Linux-релизы (cattunnel-release.pub.pem)
 KEYF=${UPDATE_SIGNING_KEY:-$ROOT/keys/update-signing.pem}
 if [ -e "$KEYF" ]; then

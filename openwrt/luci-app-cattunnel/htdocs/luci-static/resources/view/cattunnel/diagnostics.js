@@ -28,10 +28,11 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, 'Диагностика'),
-			E('div', { 'class': 'cbi-map-descr' }, 'Пароли в журнале скрыты. Кусок для mihomo вставляется в профиль nikki (/etc/nikki/profiles/…).'),
+			E('div', { 'class': 'cbi-map-descr' }, 'Пароли и ключи в журнале скрыты. Кусок для mihomo вставляется в профиль nikki (/etc/nikki/profiles/…).'),
 			E('div', { 'class': 'cbi-page-actions', 'style': 'text-align:left' }, [
 				btn('Проверить интернет через туннель', [ 'test' ]), ' ',
 				btn('Журнал движка', [ 'log', '200' ]), ' ',
+				btn('Журнал дома (P2P)', [ 'home', 'log', '120' ]), ' ',
 				download, ' ',
 				btn('Кусок конфига для mihomo', [ 'mihomo' ])
 			]),

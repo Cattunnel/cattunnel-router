@@ -83,11 +83,11 @@
 	function loadModule(path, deps) {
 		if (cache[path]) return cache[path];
 		cache[path] = fetch(path, { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error(path + ': ' + r.status); return r.text(); })
-			.then((src) => new Function('view', 'ui', 'dom', 'poll', 'fs', 'baseclass', 'ct', 'E', src)(view, ui, dom, poll, fs, baseclass, deps.ct, E));
+			.then((src) => new Function('view', 'ui', 'dom', 'poll', 'fs', 'baseclass', 'ct', 'qr', 'E', src)(view, ui, dom, poll, fs, baseclass, deps.ct, deps.qr, E));
 		return cache[path];
 	}
 
-	const PAGES = [ [ 'status', 'Состояние' ], [ 'servers', 'Серверы' ], [ 'settings', 'Настройки' ], [ 'diagnostics', 'Диагностика' ], [ 'help', 'Справка' ] ];
+	const PAGES = [ [ 'status', 'Состояние' ], [ 'servers', 'Серверы' ], [ 'home', 'Дом (P2P)' ], [ 'settings', 'Настройки' ], [ 'diagnostics', 'Диагностика' ], [ 'help', 'Справка' ] ];
 
 	function show(page) {
 		stopPolls(); ui.hideModal();
@@ -97,10 +97,10 @@
 		});
 		const main = document.getElementById('view');
 		dom.content(main, E('p', { 'class': 'loading' }, 'Загружаю…'));
-		loadModule('luci/cattunnel/common.js', {}).then((ct) =>
+		Promise.all([ loadModule('luci/cattunnel/common.js', {}), loadModule('luci/cattunnel/qr.js', {}) ]).then(([ ct, qr ]) =>
 			// каждый показ - свежий экземпляр страницы (как в LuCI при переходе)
 			fetch('luci/view/cattunnel/' + page + '.js', { cache: 'no-store' }).then((r) => r.text())
-				.then((src) => new Function('view', 'ui', 'dom', 'poll', 'fs', 'baseclass', 'ct', 'E', src)(view, ui, dom, poll, fs, baseclass, ct, E)))
+				.then((src) => new Function('view', 'ui', 'dom', 'poll', 'fs', 'baseclass', 'ct', 'qr', 'E', src)(view, ui, dom, poll, fs, baseclass, ct, qr, E)))
 			.then((v) => Promise.resolve(v.load ? v.load() : null).then((d) => v.render(d)))
 			.then((node) => dom.content(main, node))
 			.catch((e) => dom.content(main, E('div', { 'class': 'alert-message danger' }, 'Страница не загрузилась: ' + e)));

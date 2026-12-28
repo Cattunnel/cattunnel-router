@@ -10,8 +10,8 @@ start_service() {
 		logger -t cattunnel "$(cat /etc/cattunnel/WRONG_ARCH)"
 		return 0
 	fi
-	if [ ! -s /etc/cattunnel/servers.bundle ]; then
-		logger -t cattunnel "нет подписки: cattunnel import <ссылка> <age-ключ>"
+	if [ ! -s /etc/cattunnel/servers.bundle ] && [ ! -s /etc/cattunnel/manual.bundle ]; then
+		logger -t cattunnel "нет подписки и ключей: cattunnel import <ссылка> или cattunnel add-link <tt://...>"
 		return 0
 	fi
 	procd_open_instance

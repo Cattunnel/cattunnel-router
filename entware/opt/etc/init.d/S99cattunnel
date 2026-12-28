@@ -4,7 +4,7 @@ ENABLED=yes
 # Выключенный автозапуск - файл в /opt/etc/cattunnel (переустановка пакета его не трогает)
 [ ! -f /opt/etc/cattunnel/autostart.off ] || ENABLED=no
 case "$1" in
-	start)   [ "$ENABLED" = yes ] && [ -s /opt/etc/cattunnel/servers.bundle ] && /opt/bin/cattunnel start ;;
+	start)   [ "$ENABLED" = yes ] && { [ -s /opt/etc/cattunnel/servers.bundle ] || [ -s /opt/etc/cattunnel/manual.bundle ]; } && /opt/bin/cattunnel start ;;
 	stop)    shift; /opt/bin/cattunnel stop "$@" ;;
 	restart) /opt/bin/cattunnel restart ;;
 	status|check) /opt/bin/cattunnel status ;;

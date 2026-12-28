@@ -1,0 +1,9 @@
+#!/bin/sh
+# Entware (Keenetic, ASUS Merlin): CatTunnel P2P Home (экспериментальный режим).
+case "$1" in
+	start)   [ -f /opt/etc/cattunnel/home/enabled ] && /opt/bin/cattunnel home start-daemon ;;
+	stop)    /opt/bin/cattunnel home stop-daemon ;;
+	restart) /opt/bin/cattunnel home stop-daemon; [ -f /opt/etc/cattunnel/home/enabled ] && /opt/bin/cattunnel home start-daemon ;;
+	status|check) /opt/bin/cattunnel home status ;;
+	*) echo "Usage: $0 {start|stop|restart|status}" ;;
+esac
