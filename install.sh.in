@@ -36,7 +36,9 @@ say()  { echo "cattunnel-install: $*"; }
 warn() { echo "cattunnel-install: внимание - $*" >&2; }
 fail() { echo "cattunnel-install: ОШИБКА - $*" >&2; exit 1; }
 
+# BEGIN_UPGRADE_HELPERS
 @UPGRADE_HELPERS@
+# END_UPGRADE_HELPERS
 
 CHECK=0; REINSTALL=0; LUCI=1; WITH_HOME=0; HOME_ONLY=0; FILE=""; FROM=""
 while [ $# -gt 0 ]; do
@@ -101,11 +103,20 @@ LUCI_PKG=""; LUCI_SHA=""; LUCI_KB=0
 if [ $LUCI = 1 ] && [ "$KIND" != entware ] && [ -d /www/luci-static ]; then
 	row=$(pick "luci-$KIND"); [ -n "$row" ] && { set -- $row; LUCI_PKG=$1; LUCI_SHA=$2; LUCI_KB=$3; }
 fi
+pm_has() {  # <пакет>
+	case "$KIND" in
+		openwrt25) apk info -e "$1" >/dev/null 2>&1 ;;
+		*)         $PM list-installed 2>/dev/null | grep -q "^$1 " ;;
+	esac
+}
 HOME_PKG=""; HOME_SHA=""; HOME_KB=0
 if [ $WITH_HOME = 1 ]; then
 	row=$(pick "home-$KIND")
 	[ -n "$row" ] || fail "в этом install.sh нет пакета cattunnel-home для $KIND/$ARCH"
 	set -- $row; HOME_PKG=$1; HOME_SHA=$2; HOME_KB=$3
+elif [ $HOME_ONLY = 0 ] && pm_has cattunnel-home; then
+	# Если cattunnel-home уже установлен, учитываем и обновляем его вместе с основным пакетом.
+	row=$(pick "home-$KIND"); [ -n "$row" ] && { set -- $row; HOME_PKG=$1; HOME_SHA=$2; HOME_KB=$3; }
 fi
 
 # --- 2. проверки до установки -----------------------------------------------------------
@@ -134,6 +145,7 @@ if [ $HOME_ONLY = 1 ]; then
 else
 	# на обновлении старая версия освободит своё место
 	old_kb=$(du -sk "$LIB" 2>/dev/null | cut -f1); [ -n "$old_kb" ] && need=$((need - old_kb))
+	[ "$need" -lt 0 ] && need=0
 fi
 free=$(df -Pk "$TARGET" 2>/dev/null | awk 'NR == 2 {print $4}')
 if [ -z "$free" ]; then warn "не удалось узнать свободное место в $TARGET - проверяю дальше без этого"
@@ -210,19 +222,18 @@ if [ $CHECK = 1 ]; then say "проверка пройдена; --check - нич
 pm_install() {  # <файл>...
 	case "$KIND" in
 		openwrt25) apk add --allow-untrusted "$@" ;;
-		*)         $PM install "$@" ;;
+		*)
+			# On upgrade install.sh already checked free >= new - old; opkg does not
+			# subtract the installed package size and may refuse small flash routers.
+			if [ -n "${HAVE:-}" ] && [ -n "${TMPD:-}" ]; then
+				$PM install --force-space --tmp-dir "$TMPD" "$@"
+			elif [ -n "${HAVE:-}" ]; then
+				$PM install --force-space "$@"
+			else
+				$PM install "$@"
+			fi ;;
 	esac
 }
-pm_has() {  # <пакет>
-	case "$KIND" in
-		openwrt25) apk info -e "$1" >/dev/null 2>&1 ;;
-		*)         $PM list-installed 2>/dev/null | grep -q "^$1 " ;;
-	esac
-}
-# Если cattunnel-home уже установлен, обновляем его вместе с основным пакетом (без обязательного --home).
-if [ -z "$HOME_PKG" ] && [ $HOME_ONLY = 0 ] && pm_has cattunnel-home; then
-	row=$(pick "home-$KIND"); [ -n "$row" ] && { set -- $row; HOME_PKG=$1; HOME_SHA=$2; HOME_KB=$3; }
-fi
 # зависимости - заранее и по одной, чтобы было видно, какая не встала
 if [ "$KIND" = entware ]; then deps="curl"; else deps="curl kmod-tun"; fi
 missing=""
@@ -236,6 +247,50 @@ fi
 
 UPGRADE_ACTIVE=0
 UPGRADE_GUARDED=0
+UPGRADE_SNAP_MODE=tar
+tar_can_archive() {
+	ta_probe=$(mktemp -d "$TMPD/.tarprobe.XXXXXX" 2>/dev/null) || return 1
+	: > "$ta_probe/f"
+	printf '%s\n' "f" > "$ta_probe/list"
+	tar -czf "$ta_probe/a.tgz" -C "$ta_probe" -T "$ta_probe/list" >/dev/null 2>&1
+	ta_rc=$?
+	rm -rf "$ta_probe"
+	return "$ta_rc"
+}
+save_snapshot() {
+	if tar_can_archive; then
+		UPGRADE_SNAP_MODE=tar
+		tar -czf "$TMPD/previous.tar.gz" -C / -T "$TMPD/archive-files"
+		return $?
+	fi
+	# Entware BusyBox tar supports only extract/list (no -c/-T); copy files preserving symlinks and attrs.
+	UPGRADE_SNAP_MODE=dir
+	rm -rf "$TMPD/previous"
+	mkdir -p "$TMPD/previous" || return 1
+	while IFS= read -r ug_rel; do
+		[ -n "$ug_rel" ] || continue
+		[ -e "/$ug_rel" ] || [ -L "/$ug_rel" ] || continue
+		case "$ug_rel" in */*) ug_dir=${ug_rel%/*} ;; *) ug_dir= ;; esac
+		if [ -n "$ug_dir" ]; then mkdir -p "$TMPD/previous/$ug_dir" || return 1; fi
+		cp -P -p "/$ug_rel" "$TMPD/previous/$ug_rel" || return 1
+	done < "$TMPD/archive-files"
+}
+restore_snapshot() {
+	if [ "${UPGRADE_SNAP_MODE:-tar}" != dir ]; then
+		tar -xzf "$TMPD/previous.tar.gz" -C /
+		return $?
+	fi
+	[ -d "$TMPD/previous" ] || return 1
+	while IFS= read -r ug_rel; do
+		[ -n "$ug_rel" ] || continue
+		[ -e "$TMPD/previous/$ug_rel" ] || [ -L "$TMPD/previous/$ug_rel" ] || continue
+		case "$ug_rel" in */*) ug_dir=${ug_rel%/*} ;; *) ug_dir= ;; esac
+		if [ -n "$ug_dir" ] && [ ! -d "/$ug_dir" ]; then mkdir -p "/$ug_dir" || return 1; fi
+		ug_tmp="/${ug_dir:+$ug_dir/}.ct-rst.$$"
+		rm -f "$ug_tmp"
+		cp -P -p "$TMPD/previous/$ug_rel" "$ug_tmp" && mv -f "$ug_tmp" "/$ug_rel" || { rm -f "$ug_tmp"; return 1; }
+	done < "$TMPD/archive-files"
+}
 upgrade_owns_pending() {
 	[ "${UPGRADE_GUARDED:-0}" = 1 ] && [ -f "$UPGRADE_ETC/upgrade.pending" ] &&
 	[ "$(cat "$UPGRADE_ETC/upgrade.pending" 2>/dev/null)" = "${UPGRADE_PENDING_TOKEN:-}" ]
@@ -298,10 +353,15 @@ upgrade_snapshot() {
 		esac
 	done < "$TMPD/old-files" > "$TMPD/archive-files"
 	# These belong to the current transaction, never to the restored package.
-	# Restoring an earlier pending token would bypass legacy recovery on rollback.
-	find "$UPGRADE_ETC" -type f ! -path "$UPGRADE_ETC/upgrade.lock/*" ! -path "$UPGRADE_ETC/upgrade.pending" | sed 's|^/||' >> "$TMPD/archive-files"
+	# Restoring an earlier pending token would bypass legacy recovery on rollback,
+	# and restoring upgrade.log would erase the error that triggered the rollback.
+	find "$UPGRADE_ETC" -type f \
+		! -path "$UPGRADE_ETC/upgrade.lock/*" \
+		! -path "$UPGRADE_ETC/upgrade.pending" \
+		! -path "$UPGRADE_ETC/upgrade.log" \
+		! -path "$UPGRADE_ETC/upgrade-recovery.log" | sed 's|^/||' >> "$TMPD/archive-files"
 	[ -s "$TMPD/archive-files" ] || fail "не получить список файлов прежнего пакета"
-	tar -czf "$TMPD/previous.tar.gz" -C / -T "$TMPD/archive-files" || fail "не сохранить прежний пакет"
+	save_snapshot || fail "не сохранить прежний пакет"
 	# From here onward, failures restore files and keep the barrier until a successful probe.
 	printf '%s\n' "$UPGRADE_WAS_RUNNING" > "$UPGRADE_ETC/upgrade.lock/keep-rules" || fail "не записать контекст установки"
 	echo install > "$UPGRADE_ETC/upgrade.lock/context" || fail "не записать контекст установки"
@@ -317,6 +377,19 @@ upgrade_snapshot() {
 		fi
 	fi
 	UPGRADE_ACTIVE=2
+	# Legacy 1.6.0 prerm invokes the installed upgrade.sh during opkg upgrade; on
+	# Keenetic/Entware without xt_addrtype that fails before unpacking the new file.
+	# Refresh it only after the snapshot saved the original (so rollback restores it).
+	ug_helper=${TARGET%/}/usr/share/cattunnel/upgrade.sh
+	if [ "$UPGRADE_OLD_HELPER" = 1 ] && [ -r "$0" ] && ! grep -q '^guard_local_return()' "$ug_helper" 2>/dev/null; then
+		ug_htmp=$(mktemp "$TMPD/upgrade-helper.XXXXXX" 2>/dev/null || true)
+		if [ -n "$ug_htmp" ] && sed -n '/^# BEGIN_UPGRADE_HELPERS$/,/^# END_UPGRADE_HELPERS$/{ /^# BEGIN_UPGRADE_HELPERS$/d; /^# END_UPGRADE_HELPERS$/d; p; }' "$0" > "$ug_htmp" && [ -s "$ug_htmp" ]; then
+			if cp "$ug_htmp" "$ug_helper.ct-new" 2>/dev/null; then
+				mv -f "$ug_helper.ct-new" "$ug_helper" || rm -f "$ug_helper.ct-new"
+			fi
+		fi
+		rm -f "$ug_htmp"
+	fi
 	export CATTUNNEL_INSTALL_UPGRADE=1
 	export CATTUNNEL_INSTALL_KEEP_RULES=$UPGRADE_WAS_RUNNING
 }
@@ -334,7 +407,7 @@ install_exit() {
 		while IFS= read -r ug_new; do
 			case "$ug_new" in /*) if ! grep -Fxq "${ug_new#/}" "$TMPD/archive-files"; then [ -d "$ug_new" ] || rm -f "$ug_new"; fi ;; esac
 		done < "$TMPD/new-files"
-		if tar -xzf "$TMPD/previous.tar.gz" -C /; then
+		if restore_snapshot; then
 			rm -f "$UPGRADE_ETC/WRONG_ARCH"
 
 			[ "${UPGRADE_WAS_RUNNING:-0}" != 1 ] || case "$KIND" in
@@ -342,7 +415,8 @@ install_exit() {
 				*) /etc/init.d/cattunnel start ;;
 			esac
 		else
-			warn "откат не удался; снимаю временную блокировку; резервная копия: $TMPD/previous.tar.gz"
+			if [ "${UPGRADE_SNAP_MODE:-tar}" = dir ]; then ug_snap="$TMPD/previous"; else ug_snap="$TMPD/previous.tar.gz"; fi
+			warn "откат не удался; снимаю временную блокировку; резервная копия: $ug_snap"
 			upgrade_guard off
 			rm -f "$UPGRADE_ETC/upgrade.pending" "$UPGRADE_RUN/restart.pending"
 			rm -rf "$UPGRADE_ETC/upgrade.lock"
@@ -459,7 +533,7 @@ elif [ $SAME = 1 ]; then
 	case "$KIND" in
 		# apk не переставляет ту же версию; del+add (настройки в /etc/cattunnel пакету не принадлежат - останутся)
 		openwrt25) apk del cattunnel >/dev/null 2>&1 || fail "apk не удалил прежний пакет"; pm_install "$TMPD/$PKG"; rc=$? ;;
-		*)         $PM install --force-reinstall "$TMPD/$PKG"; rc=$? ;;
+		*)         pm_install --force-reinstall "$TMPD/$PKG"; rc=$? ;;
 	esac
 else
 	say "ставлю $PKG"

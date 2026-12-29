@@ -113,6 +113,37 @@ guard_scope() {  # <settings directory>; "all" or "selected" followed by resolve
 	return 0
 }
 
+guard_has_match() {  # <iptables|ip6tables> <match>
+	if [ "$1" = ip6tables ]; then gm_file=/proc/net/ip6_tables_matches; else gm_file=/proc/net/ip_tables_matches; fi
+	[ -r "$gm_file" ] || return 0
+	grep -qw "$2" "$gm_file"
+}
+
+guard_local_return() {  # <iptables|ip6tables> <chain>
+	if guard_has_match "$1" addrtype; then
+		guard_xt "$1" -t mangle -A "$2" -m addrtype --dst-type LOCAL -j RETURN
+		return $?
+	fi
+	guard_xt "$1" -t mangle -A "$2" -i lo -j RETURN || return 1
+	gl_ip_bin=$(command -v ip 2>/dev/null || true)
+	[ -n "$gl_ip_bin" ] || [ ! -x /opt/sbin/ip ] || gl_ip_bin=/opt/sbin/ip
+	[ -n "$gl_ip_bin" ] || [ ! -x /sbin/ip ] || gl_ip_bin=/sbin/ip
+	[ -n "$gl_ip_bin" ] || return 1
+	if [ "$1" = iptables ]; then
+		guard_xt "$1" -t mangle -A "$2" -p udp --sport 68 --dport 67 -j RETURN || return 1
+		guard_xt "$1" -t mangle -A "$2" -p udp --sport 67 --dport 68 -j RETURN || return 1
+		gl_ips=$("$gl_ip_bin" -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); if ($4 ~ /^[0-9.]+$/) print $4}' | sort -u)
+	else
+		guard_xt "$1" -t mangle -A "$2" -p udp --sport 546 --dport 547 -j RETURN || return 1
+		guard_xt "$1" -t mangle -A "$2" -p udp --sport 547 --dport 546 -j RETURN || return 1
+		gl_ips=$("$gl_ip_bin" -6 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); if ($4 ~ /:/) print $4}' | sort -u)
+	fi
+	[ -n "$gl_ips" ] || [ "$1" = ip6tables ] || return 1
+	for gl_ip in $gl_ips; do
+		guard_xt "$1" -t mangle -A "$2" -d "$gl_ip" -j RETURN || return 1
+	done
+}
+
 upgrade_guard() {  # on [settings directory] | off
 	case "$1" in
 	on)
@@ -167,7 +198,7 @@ upgrade_guard() {  # on [settings directory] | off
 				if guard_xt "$ug_xt" -t mangle -nL CATTUNNEL_DEV >/dev/null 2>&1; then
 					guard_xt "$ug_xt" -t mangle -A "$ug_pre" -j CATTUNNEL_DEV || return 1
 				fi
-				guard_xt "$ug_xt" -t mangle -A "$ug_pre" -m addrtype --dst-type LOCAL -j RETURN || return 1
+				guard_local_return "$ug_xt" "$ug_pre" || return 1
 				if [ "$ug_xt" = ip6tables ]; then
 					guard_xt "$ug_xt" -t mangle -A "$ug_pre" -p ipv6-icmp -j RETURN || return 1
 				fi

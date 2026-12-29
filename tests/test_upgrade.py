@@ -775,6 +775,263 @@ exec sleep 60
                         pass
                     proc.wait()
 
+    def test_snapshot_and_rollback_work_when_tar_cannot_create(self):
+        target = self.base / 'opt'
+        etc = target / 'etc/cattunnel'
+        etc.mkdir(parents=True)
+        (etc / 'cattunnel.conf').write_text("MODE='tun'\nDEVICES='phone'\nIDLE_STOP='600'\n")
+        (etc / 'servers.bundle').write_text('saved subscription')
+        (etc / 'upgrade.log').write_text('before-snapshot\n')
+        run = target / 'var/run/cattunnel'
+        run.mkdir(parents=True)
+        (run / 'run.pid').write_text(str(os.getpid()))
+        engine = target / 'libexec/cattunnel/trusttunnel_client'
+        engine.parent.mkdir(parents=True)
+        engine.write_text('old-engine')
+        link = target / 'bin/cattunnel-link'
+        link.parent.mkdir(parents=True)
+        link.symlink_to('cattunnel')
+        status = target / 'lib/opkg/status'
+        status.parent.mkdir(parents=True)
+        status.write_text('old-package-database')
+        init = target / 'etc/init.d/S99cattunnel'
+        self.executable(init, 'echo "service $*" >> "$TRACE"\n')
+        cli = target / 'bin/cattunnel'
+        self.executable(cli, 'echo "cli $*" >> "$TRACE"\nexit 0\n')
+        extra = engine.parent / 'new-only-file'
+        self.executable(self.bin / 'pm', f'printf "%s\\n" "{engine}" "{init}" "{cli}" "{link}"\n[ ! -f "{extra}" ] || echo "{extra}"\n')
+        self.executable(self.bin / 'tar', '''echo "tar: invalid option -- 'c'" >&2
+exit 1
+''')
+        work = self.base / 'work'
+        work.mkdir()
+        template = (ROOT / 'install.sh.in').read_text()
+        functions = template[template.index('UPGRADE_ACTIVE=0\n'):template.index('[ "$FETCH" = curl ]')]
+        functions = functions.replace('sleep 5', 'sleep 0.02')
+        functions = functions.replace('/opt/etc/init.d/S99cattunnel', str(init))
+        functions = functions.replace('/opt/bin/cattunnel', str(cli))
+        source = f'''TARGET='{target}'
+KIND=entware
+PM=pm
+TMPD='{work}'
+fail() {{ echo "$*" >&2; exit 1; }}
+warn() {{ echo "$*" >&2; }}
+upgrade_guard() {{ echo "guard $*" >> "$TRACE"; }}
+tun_guard() {{ echo "persistent $*" >> "$TRACE"; }}
+{(ROOT / 'common/upgrade.sh').read_text().split('guard_hosts()')[0]}
+{functions}
+upgrade_snapshot
+printf 'after-failure\n' >> '{etc}/upgrade.log'
+printf new-engine > '{engine}'
+printf new-database > '{status}'
+printf new-file > '{extra}'
+rm -f '{link}'
+install_exit 1
+'''
+        result = self.shell(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and (etc / 'upgrade.pending').exists():
+            time.sleep(.01)
+        self.assertEqual(engine.read_text(), 'old-engine')
+        self.assertEqual(status.read_text(), 'old-package-database')
+        self.assertIn('after-failure\n', (etc / 'upgrade.log').read_text())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), 'cattunnel')
+        self.assertFalse(extra.exists())
+        self.assertFalse((etc / 'upgrade.pending').exists())
+
+    def test_upgrade_snapshot_refreshes_legacy_upgrade_helper_after_backup(self):
+        target = self.base / 'opt'
+        etc = target / 'etc/cattunnel'
+        etc.mkdir(parents=True)
+        (etc / 'cattunnel.conf').write_text("MODE='tun'\nDEVICES='phone'\n")
+        (etc / 'servers.bundle').write_text('saved subscription')
+        run = target / 'var/run/cattunnel'
+        run.mkdir(parents=True)
+        (run / 'run.pid').write_text(str(os.getpid()))
+        helper = target / 'usr/share/cattunnel/upgrade.sh'
+        helper.parent.mkdir(parents=True)
+        helper.write_text('# legacy 1.6.0 helper without fallback\nupgrade_guard() { return 1; }\n')
+        status = target / 'lib/opkg/status'
+        status.parent.mkdir(parents=True)
+        status.write_text('old-status')
+        init = target / 'etc/init.d/S99cattunnel'
+        self.executable(init, 'echo "service $*" >> "$TRACE"\n')
+        cli = target / 'bin/cattunnel'
+        self.executable(cli, 'exit 0\n')
+        self.executable(self.bin / 'pm', f'printf "%s\\n" "{helper}" "{init}" "{cli}"\n')
+        self.executable(self.bin / 'tar', 'echo "tar: invalid option -- c" >&2; exit 1\n')
+        work = self.base / 'work'
+        work.mkdir()
+        template = (ROOT / 'install.sh.in').read_text()
+        functions = template[template.index('UPGRADE_ACTIVE=0\n'):template.index('[ "$FETCH" = curl ]')]
+        functions = functions.replace('sleep 5', 'sleep 0.02')
+        functions = functions.replace('/opt/etc/init.d/S99cattunnel', str(init))
+        functions = functions.replace('/opt/bin/cattunnel', str(cli))
+        script = self.base / 'installer.sh'
+        script.write_text(f'''#!/bin/sh
+set -u
+TARGET='{target}'
+KIND=entware
+PM=pm
+TMPD='{work}'
+fail() {{ echo "$*" >&2; exit 1; }}
+warn() {{ echo "$*" >&2; }}
+# BEGIN_UPGRADE_HELPERS
+{(ROOT / 'common/upgrade.sh').read_text()}
+# END_UPGRADE_HELPERS
+upgrade_guard() {{ echo "guard $*" >> "$TRACE"; }}
+tun_guard() {{ echo "persistent $*" >> "$TRACE"; }}
+{functions}
+upgrade_snapshot
+grep -q '^guard_local_return()' '{helper}' || {{ echo "helper not refreshed" >&2; exit 42; }}
+install_exit 1
+''')
+        script.chmod(0o755)
+        result = subprocess.run(['sh', str(script)], env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and (etc / 'upgrade.pending').exists():
+            time.sleep(.01)
+        self.assertIn('legacy 1.6.0 helper', helper.read_text())
+
+    def test_opkg_upgrade_uses_force_space_and_tmp_dir(self):
+        import hashlib
+        for have in ('1.6.0', ''):
+            with self.subTest(have=have):
+                base = self.base / ('space-' + (have or 'fresh'))
+                target = base / 'opt'
+                etc = target / 'etc/cattunnel'
+                etc.mkdir(parents=True)
+                (etc / 'cattunnel.conf').write_text("MODE='socks'\n")
+                (etc / 'servers.bundle').write_text('subscription')
+                engine = target / 'libexec/cattunnel/trusttunnel_client'
+                self.executable(engine, 'echo ok\n')
+                cli = target / 'bin/cattunnel'
+                self.executable(cli, 'exit 0\n')
+                init = target / 'etc/init.d/S99cattunnel'
+                self.executable(init, 'exit 0\n')
+                status = target / 'lib/opkg/status'
+                status.parent.mkdir(parents=True)
+                status.write_text('status')
+                trace = base / 'opkg.trace'
+                self.executable(target / 'bin/opkg', f'''case "$1" in
+print-architecture) echo 'arch x86_64 10' ;;
+list-installed)
+  if [ "${{2:-}}" = cattunnel ]; then {f"echo 'cattunnel - {have}'" if have else ':'}
+  else {f"echo 'cattunnel - {have}'; " if have else ''}echo 'curl - 1.0'
+  fi ;;
+files) printf '%s\\n' '{engine}' '{init}' '{cli}' ;;
+install) echo "$*" >> '{trace}'; exit 0 ;;
+*) exit 0 ;;
+esac
+''')
+                for name in ('iptables', 'ip6tables'):
+                    self.executable(self.bin / name, 'case " $* " in *" -C "*) exit 1 ;; esac\nexit 0\n')
+                self.executable(self.bin / 'uname', 'case "$1" in -m) echo x86_64 ;; -r) echo 6.1 ;; esac\n')
+                self.executable(self.bin / 'id', 'echo 0\n')
+                packages = base / 'packages'
+                packages.mkdir()
+                package = packages / 'cattunnel-test.ipk'
+                package.write_bytes(b'test-package')
+                digest = hashlib.sha256(package.read_bytes()).hexdigest()
+                tmpdir = base / 'tmp'
+                tmpdir.mkdir()
+                script = (ROOT / 'install.sh.in').read_text()
+                script = script.replace('@UPGRADE_HELPERS@', (ROOT / 'common/upgrade.sh').read_text())
+                script = script.replace('@VER@', '2.0').replace('@MIRRORS@', '')
+                script = script.replace('@PKGS@', f'entware x86_64 {package.name} {digest} 1')
+                script = script.replace('/opt', str(target)).replace('/tmp', str(tmpdir))
+                script = script.replace('/etc/openwrt_release', str(base / 'absent-firmware'))
+                installer = base / 'install.sh'
+                installer.write_text(script)
+                result = subprocess.run(['sh', str(installer), '--from', str(packages)], env=self.env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                line = trace.read_text()
+                if have:
+                    self.assertIn('--force-space', line)
+                    self.assertIn('--tmp-dir', line)
+                else:
+                    self.assertNotIn('--force-space', line)
+
+    def test_iptables_barrier_falls_back_when_addrtype_match_is_absent(self):
+        matches4 = self.base / 'ip_tables_matches'
+        matches6 = self.base / 'ip6_tables_matches'
+        matches4.write_text('mac\nmark\nudp\n')
+        matches6.write_text('mac\nmark\nudp\n')
+        for name in ('iptables', 'ip6tables'):
+            self.executable(self.bin / name, '''echo "$(basename "$0") $*" >> "$TRACE"
+case " $* " in
+  *" -m addrtype "*) echo "$(basename "$0"): No chain/target/match by that name." >&2; exit 1 ;;
+  *" -C "*) exit 1 ;;
+  *" -L "*) exit 0 ;;
+esac
+exit 0
+''')
+        self.executable(self.bin / 'ip', '''case "$1 $2" in
+  "-4 -o") echo "1: lo inet 127.0.0.1/8 scope host lo"; echo "34: br0 inet 192.168.10.1/24 brd 192.168.10.255 scope global br0" ;;
+  "-6 -o") echo "1: lo inet6 ::1/128 scope host"; echo "34: br0 inet6 fe80::1/64 scope link" ;;
+esac
+''')
+        helpers = (ROOT / 'common/upgrade.sh').read_text()
+        helpers = helpers.replace('/etc/openwrt_release', str(self.base / 'absent'))
+        helpers = helpers.replace('/proc/net/ip_tables_matches', str(matches4))
+        helpers = helpers.replace('/proc/net/ip6_tables_matches', str(matches6))
+        result = self.shell(helpers + '\nguard_family() { command -v "$1" >/dev/null; }\nupgrade_guard on\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trace = self.trace.read_text()
+        self.assertNotIn('-m addrtype', trace)
+        self.assertIn('iptables -w -t mangle -A CT_UP_P_A -i lo -j RETURN', trace)
+        self.assertIn('iptables -w -t mangle -A CT_UP_P_A -d 192.168.10.1 -j RETURN', trace)
+        self.assertIn('ip6tables -w -t mangle -A CT_UP_P_A -d fe80::1 -j RETURN', trace)
+
+    def test_install_check_includes_installed_home_and_clamps_need(self):
+        target = self.base / 'opt'
+        (target / 'etc').mkdir(parents=True)
+        (target / 'bin').mkdir(parents=True)
+        (target / 'libexec/cattunnel').mkdir(parents=True)
+        self.executable(target / 'bin/opkg', '''case "$1" in
+print-architecture) echo 'arch mipsel-3.4_kn 10' ;;
+list-installed)
+  if [ "${2:-}" = cattunnel ]; then echo 'cattunnel - 1.6.0'
+  elif [ "${2:-}" = cattunnel-home ]; then echo 'cattunnel-home - 1.6.0'
+  else printf 'cattunnel - 1.6.0\\ncattunnel-home - 1.6.0\\ncurl - 8.0\\n'
+  fi ;;
+*) exit 0 ;;
+esac
+''')
+        self.executable(self.bin / 'uname', 'case "$1" in -m) echo mips ;; -r) echo 4.9-ndm-5 ;; esac\n')
+        self.executable(self.bin / 'du', 'echo "35496\t/opt/libexec/cattunnel"\n')
+        self.executable(self.bin / 'df', 'printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubi0_0 56400 30600 22900 57%% /opt\\n"\n')
+        self.executable(self.bin / 'id', 'echo 0\n')
+        self.executable(self.bin / 'curl', 'exit 0\n')
+        self.executable(self.bin / 'sha256sum', 'echo deadbeef\n')
+        script = (ROOT / 'install.sh.in').read_text()
+        pkgs = (
+            'entware mipsel cattunnel_1.6.1_entware-mipsel.ipk deadbeef 29884\n'
+            'home-entware mipsel cattunnel-home_1.6.1_entware-mipsel.ipk cafebabe 9132\n'
+        )
+        script = (script
+                  .replace('@VER@', '1.6.1')
+                  .replace('@MIRRORS@', 'https://example.invalid')
+                  .replace('@UPGRADE_HELPERS@', (ROOT / 'common/upgrade.sh').read_text())
+                  .replace('@PKGS@', pkgs)
+                  .replace('/opt/bin/opkg', str(target / 'bin/opkg'))
+                  .replace('/opt/etc', str(target / 'etc'))
+                  .replace('TARGET=/opt', f'TARGET={target}')
+                  .replace('LIB=/opt/libexec/cattunnel', f'LIB={target}/libexec/cattunnel')
+                  .replace('/etc/openwrt_release', str(self.base / 'absent')))
+        installer = self.base / 'install.sh'
+        installer.write_text(script)
+        installer.chmod(0o755)
+        result = subprocess.run(['sh', str(installer), '--check'], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn('нужно -', result.stdout)
+        self.assertIn('нужно 4 МБ', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
